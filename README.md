@@ -16,14 +16,14 @@ The [before](examples/state_fixed.rt) and [after](examples/state.rt) files have 
 Use current stable Rust, Cargo and Git. The first build needs access to dependencies. No Rattle toolchain is required.
 
 ```sh
-cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev baf7b13210bfce569ee81d5cf05cafbb5bfe2634 rattle-cover
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --branch main rattle-cover
 rattle-cover --version
 ```
 
 To reproduce the example from source, run the following commands.
 
 ```sh
-git clone -b feature/v0.5-abstract-contracts https://github.com/shbhmrzd/rattle-cover.git
+git clone https://github.com/shbhmrzd/rattle-cover.git
 cd rattle-cover
 cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
@@ -63,6 +63,17 @@ Scan the project directory to resolve sibling modules. Git comparisons also rech
 
 On 86 upstream files, v0.4 analyzed 220 functions, including 75 of the 164 entries that v0.3 skipped. See the [per-signature breakdown](docs/coverage.md) and the [separate cross-file experiment](docs/validation.md#cross-file-check).
 
+## Follow local dependencies across crates
+
+Run from the Bazel workspace root to resolve a return type imported from another Rattle crate. For example, a function returning `low::Ticket` can be checked against the fields in the `low` library when its build rule declares that dependency.
+
+```sh
+rattle-cover analyze . --bazel --gaps-only
+rattle-cover diff --git HEAD^ HEAD --bazel --fail-on regression
+```
+
+The scanner reads literal local dependency lists from `BUILD.bazel`. It never executes build files or downloads dependencies. Git mode checks both complete snapshots so it can catch a changed dependency even if the caller's source is unchanged. See [supported build rules](docs/analysis.md#local-bazel-dependencies) and [the upstream experiment](docs/validation.md#cross-crate-check).
+
 ## Review a change
 
 From a Rattle project with the base and head commits available locally, compare the branch with its merge base. An existing omission on an unchanged field will stay quiet.
@@ -91,7 +102,7 @@ rattle-cover diff --git "$base" HEAD --fail-on regression
 | `--fail-on regression` | A new unmentioned field, a direct equality reduced to a mention, or explicit preservation lost to a different equality or a mention |
 | `--fail-on review` | All regressions plus uncertain changes such as a deleted outcome, removed function or an edited predicate with identical field labels |
 
-Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. A Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
+Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. Without `--bazel`, a Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
 
 ## How it works
 

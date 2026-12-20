@@ -7,11 +7,12 @@ use rattle_cover::{
 use serde::Serialize;
 
 const HELP: &str =
-    "rattle-cover diff BEFORE AFTER [--json | --markdown] [--fail-on never|regression|review]
+    "rattle-cover diff BEFORE AFTER [--bazel] [--json | --markdown] [--fail-on never|regression|review]
 rattle-cover diff --git BASE HEAD [same options]
 
 Compare two .rt files, two directories, or two local commits. Git mode reads
-changed files from the entire repository. Use a merge base for a pull request.
+changed files from the entire repository. With --bazel, compare whole
+workspaces and resolve local BUILD.bazel dependencies. Use a merge base for a pull request.
 The default only reports changes. 'review' also gates uncertain changes and
 removed outcomes. Exit 1 when the gate triggers, 2 for errors. No proofs run.";
 
@@ -128,6 +129,7 @@ fn render(diff: &Diff, markdown: bool) {
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
     let mut git = false;
+    let mut bazel = false;
     let mut json = false;
     let mut markdown = false;
     let mut policy = "never".to_string();
@@ -139,6 +141,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
                 return Ok(0);
             }
             "--git" => git = true,
+            "--bazel" => bazel = true,
             "--json" => json = true,
             "--markdown" => markdown = true,
             "--fail-on" => policy = args.next().ok_or("missing --fail-on policy")?,
@@ -155,7 +158,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
     if !matches!(policy.as_str(), "never" | "regression" | "review") {
         return Err(HELP.into());
     }
-    let mut changes = inputs::compare(before, after, git)?;
+    let mut changes = inputs::compare(before, after, git, bazel)?;
     changes.findings.sort_by_key(|f| f.level);
     let s = &changes.summary;
     let empty = s.files_compared != 0 && s.functions_before + s.functions_after == 0;

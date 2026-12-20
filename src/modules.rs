@@ -55,6 +55,7 @@ impl Module<'_> {
 #[derive(Default)]
 pub(crate) struct Index<'a> {
     modules: BTreeMap<String, Module<'a>>,
+    dependencies: crate::bazel::Dependencies,
     parents: BTreeMap<String, Option<String>>,
     models: BTreeMap<(String, &'a str), Option<Model>>,
 }
@@ -263,8 +264,14 @@ fn children(file: &str, name: &str) -> [String; 2] {
 }
 
 impl<'a> Index<'a> {
-    pub fn build(files: &BTreeMap<String, Words<'a>>) -> Self {
-        let mut index = Self::default();
+    pub fn build(
+        files: &BTreeMap<String, Words<'a>>,
+        dependencies: crate::bazel::Dependencies,
+    ) -> Self {
+        let mut index = Self {
+            dependencies,
+            ..Self::default()
+        };
         for (file, w) in files {
             index.scan(file, w, files, 0);
         }
@@ -275,7 +282,7 @@ impl<'a> Index<'a> {
                 else {
                     continue;
                 };
-                if let Some((module, name)) = index.resolve(file, &names, 0) {
+                if let Some((module, name)) = index.resolve(file, &names, 0, true) {
                     let Some(decl) = index.modules[&module].defs.get(name) else {
                         continue;
                     };
@@ -326,6 +333,8 @@ impl<'a> Index<'a> {
                         if m.children.insert(name, id).is_some() {
                             m.ambiguous.insert(name);
                         }
+                    } else {
+                        m.ambiguous.insert(name);
                     }
                     i = next(w, i + 2);
                 }
@@ -385,7 +394,25 @@ impl<'a> Index<'a> {
         self.modules.insert(file.into(), m);
     }
 
-    fn resolve(&self, file: &str, names: &[&'a str], depth: usize) -> Option<(String, &'a str)> {
+    fn root<'s>(&'s self, file: &'s str) -> Option<&'s str> {
+        let mut root = file;
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = self.parents.get(root) {
+            if !seen.insert(root) {
+                return None;
+            }
+            root = parent.as_deref()?;
+        }
+        Some(root)
+    }
+
+    fn resolve(
+        &self,
+        file: &str,
+        names: &[&'a str],
+        depth: usize,
+        external: bool,
+    ) -> Option<(String, &'a str)> {
         if depth > 32 {
             return None;
         }
@@ -397,17 +424,7 @@ impl<'a> Index<'a> {
         let scope = match key {
             "self" => file,
             "super" => self.parents.get(file)?.as_deref()?,
-            "crate" => {
-                let mut root = file;
-                let mut seen = BTreeSet::new();
-                while let Some(parent) = self.parents.get(root) {
-                    if !seen.insert(root) {
-                        return None;
-                    }
-                    root = parent.as_deref()?;
-                }
-                root
-            }
+            "crate" => self.root(file)?,
             _ => {
                 if let Some(pre) = m.imports.get(key) {
                     if m.defs.contains_key(key) {
@@ -415,21 +432,30 @@ impl<'a> Index<'a> {
                     }
                     let mut expanded = pre.clone();
                     expanded.extend_from_slice(tail);
-                    return self.resolve(file, &expanded, depth + 1);
+                    return self.resolve(file, &expanded, depth + 1, true);
                 }
                 if tail.is_empty() {
                     return Some((file.into(), key));
                 }
-                m.children.get(key)?
+                if let Some(local) = m.children.get(key) {
+                    local
+                } else {
+                    // Only the leading name in a path may name a dependency.
+                    // A named import starts its own path in its declaring crate.
+                    if !external || m.defs.contains_key(key) {
+                        return None;
+                    }
+                    self.dependencies.get(self.root(file)?)?.get(key)?
+                }
             }
         };
-        self.resolve(scope, tail, depth + 1)
+        self.resolve(scope, tail, depth + 1, false)
     }
 
     // An inherent impl may appear in a sibling module of the type it extends.
     pub fn declared(&self, file: &str, ty: Words<'a>) -> bool {
         path(ty)
-            .and_then(|names| self.resolve(file, &names, 0))
+            .and_then(|names| self.resolve(file, &names, 0, true))
             .is_some_and(|(scope, name)| self.local(&scope, name))
     }
 
@@ -494,7 +520,7 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        let (scope, name) = self.resolve(file, names, 0)?;
+        let (scope, name) = self.resolve(file, names, 0, true)?;
         if matches!(self.models.get(&(scope.clone(), name)), Some(None)) {
             return None;
         }

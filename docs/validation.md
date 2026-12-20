@@ -74,6 +74,21 @@ The new skip total includes 87 of the original entries and 21 newly encountered 
 
 Both versions reported zero findings on identical copies and exactly four regressions on the four controlled edits.
 
+## Cross-crate check
+
+The original 86-file snapshot omits build metadata. To check cross-crate resolution separately, run the following command against the pinned upstream checkout.
+
+```sh
+python3 scripts/check_upstream.py ../rattle/rattle/tests --with-bazel
+```
+
+The script keeps the same 86 source files, adds the original `BUILD.bazel` files for the two consumers and their two libraries, and compares the same workspace with and without `--bazel`. The number of supported functions rises from 276 to 278. All 276 existing reports are identical.
+
+- `ticket` returns `low::Ticket`, a tuple struct. The scanner finds `result.field-0` unmentioned.
+- `of_another_crate` returns `spec_names::Shape`. The contract equates the whole enum value to a constructor. Its variant payloads remain outside the analysis.
+
+These results need the build metadata and leave the historical [42-signature report](abstract-coverage.md) unchanged. The two previously unknown quantified postconditions remain unknown.
+
 ## Cross-file check
 
 With `--with-modules`, the script adds the 11 sibling `.rt` files from the selected source directories. It scans the same 97 files twice, once with each file in a separate directory and once with the original layout. v0.5 supported 308 functions in isolation and 310 with module resolution. v0.4 supported 248 and 250 respectively. Neither version lost any functions when the files were linked.

@@ -302,3 +302,81 @@ fn diff_finds_missing_post_inside_a_triple() {
     let text = String::from_utf8(o.stdout).unwrap();
     assert!(text.contains("equality → unmentioned"));
 }
+
+#[test]
+fn bazel_build_only_changes_recheck_consumers_in_git() {
+    let s = Sandbox::create();
+    s.git(&["init", "-q"]);
+    for dir in ["a", "b"] {
+        s.write(&format!("{dir}/BUILD.bazel"), "rattle_library(name='data')");
+    }
+    s.write("a/src/lib.rt", "pub struct Row{id:u8}");
+    s.write("b/src/lib.rt", "pub struct Row{id:u8,owner:u8}");
+    s.write(
+        "api/BUILD.bazel",
+        "rattle_library(name='api',deps=['//a:data'])",
+    );
+    s.write(
+        "api/src/lib.rt",
+        "use data::Row; fn read()->Row ensures {result.id ≡ 1} {}",
+    );
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "base"]);
+    s.write(
+        "api/BUILD.bazel",
+        "rattle_library(name='api',deps=['//b:data'])",
+    );
+    s.git(&["commit", "-qam", "redirect dependency"]);
+    let out = s.run(&["analyze", ".", "--bazel", "--json", "--fail-on-gap"], 1);
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["files"].as_array().unwrap().len(), 3);
+    assert_eq!(result["summary"]["gaps"], 1);
+    s.write("api/BUILD.bazel", "broken(");
+    let out = s.run(
+        &[
+            "diff",
+            "--bazel",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--json",
+            "--fail-on",
+            "regression",
+        ],
+        1,
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["summary"]["regressions"], 1);
+    assert_eq!(result["findings"][0]["path"], "api/src/lib.rt");
+    assert_eq!(result["findings"][0]["field"], "result.owner");
+    s.run(
+        &["diff", "--git", "HEAD^", "HEAD", "--fail-on", "regression"],
+        0,
+    );
+}
+
+#[test]
+fn directory_comparison_takes_each_snapshots_own_bazel_types() {
+    let s = Sandbox::create();
+    for side in ["old", "new"] {
+        s.write(
+            &format!("{side}/dep/BUILD.bazel"),
+            "rattle_library(name='dep')",
+        );
+        s.write(
+            &format!("{side}/app/BUILD.bazel"),
+            "rattle_library(name='app', deps=['//dep'])",
+        );
+        s.write(
+            &format!("{side}/app/src/lib.rt"),
+            "fn read()->dep::Row ensures {result.id ≡ 1} {}",
+        );
+    }
+    s.write("old/dep/src/lib.rt", "pub struct Row{id:u8}");
+    s.write("new/dep/src/lib.rt", "pub struct Row{id:u8,owner:u8}");
+    s.run(
+        &["diff", "old", "new", "--bazel", "--fail-on", "regression"],
+        1,
+    );
+    s.run(&["analyze", "old/dep/src/lib.rt", "--bazel"], 2);
+}

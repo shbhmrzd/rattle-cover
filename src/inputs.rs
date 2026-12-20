@@ -9,7 +9,14 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
+fn metadata(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|s| s.to_str()),
+        Some("BUILD.bazel" | "MODULE.bazel")
+    )
+}
+
+fn files(path: &Path, bazel: bool) -> io::Result<Vec<PathBuf>> {
     let mut paths = vec![];
     let mut todo = vec![path.to_owned()];
     while let Some(path) = todo.pop() {
@@ -21,7 +28,9 @@ pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
                     todo.push(e.path());
                 }
             }
-        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rt") {
+        } else if kind.is_file()
+            && (path.extension().is_some_and(|ext| ext == "rt") || bazel && metadata(&path))
+        {
             paths.push(path);
         }
     }
@@ -44,7 +53,7 @@ fn read(path: &Path) -> Result<Review, String> {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("invalid filename")?;
-        return snapshot(&local(parent)?, false)?
+        return snapshot(&local(parent, false)?, false, false)?
             .remove(key)
             .ok_or_else(|| format!("missing source: {}", path.display()));
     }
@@ -69,7 +78,7 @@ fn git(args: &[&str]) -> Result<String, String> {
 
 type Tree = BTreeMap<String, String>;
 
-fn tree(rev: &str) -> Result<Tree, String> {
+fn tree(rev: &str, bazel: bool) -> Result<Tree, String> {
     let commit = git(&[
         "rev-parse",
         "--verify",
@@ -80,7 +89,9 @@ fn tree(rev: &str) -> Result<Tree, String> {
     let mut map = Tree::new();
     for entry in items.split_terminator('\0') {
         let (meta, path) = entry.split_once('\t').ok_or("malformed ls-tree record")?;
-        if !path.ends_with(".rt") || path.split('/').any(|c| c == "target" || c == ".git") {
+        if !(path.ends_with(".rt") || bazel && metadata(Path::new(path)))
+            || path.split('/').any(|c| c == "target" || c == ".git")
+        {
             continue;
         }
         let mut parts = meta.split_ascii_whitespace();
@@ -98,9 +109,9 @@ fn tree(rev: &str) -> Result<Tree, String> {
     Ok(map)
 }
 
-fn local(root: &Path) -> Result<Tree, String> {
+fn local(root: &Path, bazel: bool) -> Result<Tree, String> {
     let mut map = Tree::new();
-    for path in files(root).map_err(|e| format!("{}: {e}", root.display()))? {
+    for path in files(root, bazel).map_err(|e| format!("{}: {e}", root.display()))? {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let name = relative
             .to_str()
@@ -151,7 +162,7 @@ fn batch(paths: &[(&String, &String)], out: &mut Tree) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot(tree: &Tree, git_mode: bool) -> Result<BTreeMap<String, Review>, String> {
+fn snapshot(tree: &Tree, git_mode: bool, bazel: bool) -> Result<BTreeMap<String, Review>, String> {
     let mut src = Tree::new();
     if git_mode {
         for paths in tree.iter().collect::<Vec<_>>().chunks(32) {
@@ -165,20 +176,27 @@ fn snapshot(tree: &Tree, git_mode: bool) -> Result<BTreeMap<String, Review>, Str
             );
         }
     }
-    analyze_files(&src)
+    if bazel {
+        rattle_cover::analyze_bazel_files(&src)
+    } else {
+        analyze_files(&src)
+    }
 }
 
-pub fn scan(root: &Path) -> Result<BTreeMap<String, Review>, String> {
+pub fn scan(root: &Path, bazel: bool) -> Result<BTreeMap<String, Review>, String> {
     if fs::symlink_metadata(root).is_ok_and(|m| m.is_file())
         && root.extension().is_some_and(|e| e == "rt")
     {
+        if bazel {
+            return Err("--bazel requires a workspace directory".into());
+        }
         return Ok(BTreeMap::from([(
             root.to_string_lossy().into_owned(),
             read(root)?,
         )]));
     }
-    let tree = local(root)?;
-    let reviews = snapshot(&tree, false)?;
+    let tree = local(root, bazel)?;
+    let reviews = snapshot(&tree, false, bazel)?;
     Ok(reviews
         .into_iter()
         .map(|(rel, r)| (tree[&rel].clone(), r))
@@ -216,9 +234,9 @@ fn affected(a: &Tree, b: &Tree) -> BTreeSet<String> {
         .collect()
 }
 
-pub fn compare(before: &str, after: &str, from_git: bool) -> Result<Diff, String> {
+pub fn compare(before: &str, after: &str, from_git: bool, bazel: bool) -> Result<Diff, String> {
     let (mut a, mut b) = if from_git {
-        (tree(before)?, tree(after)?)
+        (tree(before, bazel)?, tree(after, bazel)?)
     } else {
         let (a, b) = (Path::new(before), Path::new(after));
         for path in [a, b] {
@@ -236,25 +254,36 @@ pub fn compare(before: &str, after: &str, from_git: bool) -> Result<Diff, String
             return Err("compare two files or two directories".into());
         }
         if a.is_file() {
+            if bazel {
+                return Err("--bazel requires two workspace directories or Git revisions".into());
+            }
             let mut diff = Diff::default();
             diff.compare(after, &read(a)?, &read(b)?)?;
             return Ok(diff);
         }
-        (local(a)?, local(b)?)
+        (local(a, bazel)?, local(b, bazel)?)
     };
     if !from_git && a.is_empty() && b.is_empty() {
         return Err("no .rt files to compare".into());
     }
-    if from_git {
+    // A BUILD-only change can redirect an unchanged caller across crate
+    // boundaries. Compare complete snapshots only in the opt-in mode.
+    if from_git && a == b {
+        return Ok(Diff::default());
+    }
+    if from_git && !bazel {
         let paths = affected(&a, &b);
         a.retain(|p, _| paths.contains(p));
         b.retain(|p, _| paths.contains(p));
     }
-    let old = snapshot(&a, from_git).map_err(|e| format!("{before}: {e}"))?;
-    let new = snapshot(&b, from_git).map_err(|e| format!("{after}: {e}"))?;
+    let old = snapshot(&a, from_git, bazel).map_err(|e| format!("{before}: {e}"))?;
+    let new = snapshot(&b, from_git, bazel).map_err(|e| format!("{after}: {e}"))?;
     let mut diff = Diff::default();
     let empty = analyze("")?;
-    for path in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+    if !from_git && old.is_empty() && new.is_empty() {
+        return Err("no .rt files to compare".into());
+    }
+    for path in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
         let left = old.get(path).unwrap_or(&empty);
         let right = new.get(path).unwrap_or(&empty);
         if from_git && a.get(path) == b.get(path) && left == right {

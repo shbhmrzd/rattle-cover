@@ -10,6 +10,16 @@ Scan the project directory to include the crate root and its modules. For `mod t
 
 A type alias and its fields use the names visible where they were defined. Type arguments use the names visible where they were supplied. For example, if two modules both define `Ticket`, the `Ticket` in `Slot<Ticket>` belongs to the caller's scope. Ambiguous imports and missing or cyclic layouts cause skips. The scanner does not search unrelated crates by name or expand macros and wildcard imports.
 
+### Local Bazel dependencies
+
+Use `--bazel` on a directory, a pair of directories or two Git revisions. A single file lacks workspace context. The library equivalent is `analyze_bazel_files` with paths relative to the workspace root.
+
+The scanner recognizes one direct `rattle_library` or `rattle_binary` rule per `BUILD.bazel`, with a literal name and a literal list of dependencies. It expects `src/lib.rt` for libraries and `src/main.rt` for binaries. A label such as `//types:low` must match a library named `low` in `types/BUILD.bazel`. The shorthand `//types/low` requires a library named `low` in that package. The nearest `MODULE.bazel` anchors these labels, falling back to the scan root.
+
+Only declared local dependencies may supply a type. Local modules take precedence. This analysis does not evaluate Starlark, run Bazel, enforce visibility rules or fetch remote repositories. Computed dependency lists, custom source layouts, multiple Rattle rules in one package, conflicting names and external labels cannot supply a reliable mapping. Review skipped signatures when a type is unresolved.
+
+Git comparisons in this mode read every regular Rattle source and build descriptor in each revision. A build-only change can alter an unchanged function's output fields. This takes more work than the default comparison and an invalid unrelated source may prevent a full scan.
+
 ### Reading an output path
 
 | Type or state | What a path means |

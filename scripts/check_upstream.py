@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import re
 import json
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -162,6 +163,34 @@ def compare_abstract(v03, v04, current, root, output):
         output.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
 
 
+def check_bazel(report, tests, base, temp):
+    """Hold all 86 source files constant and add the two explicit dependency edges."""
+    workspace = temp / "workspace"
+    root = workspace / "tests"
+    shutil.copytree(base, root)
+    for package in ("programs/destructors/layers/low", "programs/destructors/layers/mid",
+                    "prover/imported_variants", "prover/spec_names"):
+        source = tests / package / "BUILD.bazel"
+        if source.is_symlink() or not source.is_file():
+            raise SystemExit(f"Expected a regular build file at {source}")
+        shutil.copyfile(source, root / package / "BUILD.bazel")
+    isolated, _ = signature_sets(report("analyze", workspace), root)
+    linked, _ = signature_sets(report("analyze", workspace, "--bazel"), root)
+    expected = {
+        ("programs/destructors/layers/mid/src/lib.rt", 10, "ticket"): {"result.field-0": "unmentioned"},
+        ("prover/imported_variants/src/lib.rt", 21, "of_another_crate"): {"result": "equality"},
+    }
+    gained = linked.keys() - isolated.keys()
+    changed = [k for k, fn in isolated.items() if linked.get(k) != fn]
+    if changed or gained != expected.keys():
+        raise SystemExit(f"Unexpected cross-crate changes: {changed}, gained: {sorted(gained)}")
+    for key, fields in expected.items():
+        if linked[key]["branches"][0]["fields"] != fields:
+            raise SystemExit(f"Incorrect cross-crate evidence for {key}")
+    print(f"Same sources with four BUILD.bazel files: {len(isolated)} → {len(linked)}. "
+          "Both imported outputs matched. Previous results unchanged.")
+
+
 def check_modules(report, tests, base, temp):
     """Keep the source bytes fixed and change only module visibility."""
     linked, isolated = temp / "linked", temp / "isolated"
@@ -202,6 +231,8 @@ def run():
     parser.add_argument("--report", type=Path, help="Write the matched comparison as Markdown")
     parser.add_argument("--v04", help="v0.4 executable for the matched 42-signature comparison")
     parser.add_argument("--abstract-report", type=Path, help="Write the 42-signature comparison")
+    parser.add_argument("--with-bazel", action="store_true",
+                        help="Check the two remaining imports using the four original BUILD.bazel files")
     parser.add_argument("--with-modules", action="store_true",
                         help="Also check sibling modules against isolated files at the pinned revision")
     args = parser.parse_args()
@@ -238,6 +269,8 @@ def run():
                 compare_abstract(old, v04, scan, base, args.abstract_report)
             else:
                 compare(old, scan, base, None)
+        if args.with_bazel:
+            check_bazel(report, args.tests, base, Path(temp))
         if args.with_modules:
             check_modules(report, args.tests, base, Path(temp))
         if report("diff", base, changed)["findings"]:
