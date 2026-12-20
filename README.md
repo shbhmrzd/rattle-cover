@@ -16,18 +16,34 @@ The [before](examples/state_fixed.rt) and [after](examples/state.rt) files have 
 Use current stable Rust, Cargo and Git. The first build needs access to dependencies. No Rattle toolchain is required.
 
 ```sh
-cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev 0aed6a2413927218622068d2db5399bb7e7c379b rattle-cover
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev 33bc0e8c92a2e3b4aea0e7dca80c62d452342e40 rattle-cover
 rattle-cover --version
 ```
 
 To reproduce the example from source, run the following commands.
 
 ```sh
-git clone -b feature/v0.3-contract-diff https://github.com/shbhmrzd/rattle-cover.git
+git clone -b feature/v0.4-type-resolution https://github.com/shbhmrzd/rattle-cover.git
 cd rattle-cover
 cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
+
+## Track generic fields across files
+
+In [this example](examples/modules/lib.rt), `Booking` is an alias for `Slot<Ticket>`. Both structs live in [types.rt](examples/modules/types.rt). On rejection the contract keeps the ticket ID and the slot version, but leaves the owner unspecified.
+
+```sh
+cargo run --locked -- analyze examples/modules --gaps-only
+```
+
+```text
+examples/modules/lib.rt:9  reserve  result ≡ false  b.new.item.owner unmentioned
+```
+
+Scan the project directory to resolve sibling modules. Git comparisons also recheck unchanged contracts when their types change. If a type parameter remains abstract, the report marks its path as a **whole value**. That check can find a missing reference to the value but cannot inspect its internal fields.
+
+On 86 upstream files, v0.4 analyzed 220 functions, including 75 of the 164 entries that v0.3 skipped. See the [per-signature breakdown](docs/coverage.md) and the [separate cross-file experiment](docs/validation.md#cross-file-check).
 
 ## Review a change
 

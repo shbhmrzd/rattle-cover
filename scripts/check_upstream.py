@@ -82,12 +82,46 @@ def compare(baseline, current, root, output):
         output.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
 
 
+def check_modules(report, tests, base, temp):
+    """Keep the source bytes fixed and change only module visibility."""
+    linked, isolated = temp / "linked", temp / "isolated"
+    original = {}
+    for lib in sorted(base.rglob("lib.rt")):
+        for path in sorted((tests / lib.relative_to(base).parent).glob("*.rt")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            relative = path.relative_to(tests)
+            separate = Path(str(len(original))) / path.name
+            original[separate.as_posix()] = relative.as_posix()
+            data = path.read_bytes()
+            for copy in (linked / relative, isolated / separate):
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                copy.write_bytes(data)
+    together, _ = signature_sets(report("analyze", linked), linked)
+    alone, _ = signature_sets(report("analyze", isolated), isolated)
+    detached = {(original[path], line, name) for path, line, name in alone}
+    gained = together.keys() - detached
+    lost = detached - together.keys()
+    print(f"{len(original)} files, {len(detached)} functions in isolation, "
+          f"{len(together)} with module resolution. Gained {sorted(gained)}, lost {sorted(lost)}.")
+    path = "prover/derives/indexes/src/claims.rt"
+    expected = {
+        (path, 27, "clone_node"): {"result.value": "equality", "result.parent.index": "unmentioned"},
+        (path, 63, "clone_point"): {"result.weight": "equality", "result.arrow.to.index": "unmentioned"},
+    }
+    for key, fields in expected.items():
+        if key not in gained or together[key]["branches"][0]["fields"] != fields:
+            raise SystemExit(f"Expected cross-file resolution of {key} to yield {fields}")
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tests", type=Path, help="Path to rattle/tests")
     parser.add_argument("--bin", default="target/release/rattle-cover")
     parser.add_argument("--baseline", help="v0.3 executable for a matched comparison")
     parser.add_argument("--report", type=Path, help="Write the matched comparison as Markdown")
+    parser.add_argument("--with-modules", action="store_true",
+                        help="Also check sibling modules against isolated files at the pinned revision")
     args = parser.parse_args()
     if args.report and not args.baseline:
         parser.error("--report needs --baseline")
@@ -113,6 +147,8 @@ def run():
         if args.baseline:
             old = json.loads(subprocess.check_output([args.baseline, "analyze", base, "--json"]))
             compare(old, scan, base, args.report)
+        if args.with_modules:
+            check_modules(report, args.tests, base, Path(temp))
         if report("diff", base, changed)["findings"]:
             raise SystemExit("identical snapshots produced findings")
         for path, name, clause, _ in CASES:

@@ -24,7 +24,7 @@ jobs:
         run: |
           base=$(git merge-base "$BASE" "$HEAD_SHA")
           echo "sha=$base" >> "$GITHUB_OUTPUT"
-      - uses: shbhmrzd/rattle-cover@0aed6a2413927218622068d2db5399bb7e7c379b
+      - uses: shbhmrzd/rattle-cover@33bc0e8c92a2e3b4aea0e7dca80c62d452342e40
         with:
           base: ${{ steps.base.outputs.sha }}
           head: ${{ github.event.pull_request.head.sha }}
