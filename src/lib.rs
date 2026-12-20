@@ -6,6 +6,7 @@ mod lexer;
 mod modules;
 mod shapes;
 mod spec;
+pub mod triage;
 use evidence::{inspect, projection, references};
 use modules::Index;
 use serde::Serialize;
@@ -60,6 +61,8 @@ pub struct Function {
     pub specs: Vec<String>,
     #[serde(skip)]
     definitions: BTreeMap<String, Arc<str>>,
+    #[serde(skip)]
+    hints: triage::Hints,
     // Keep normalized clause text only for in-process comparison. Reports
     // should not embed arbitrary source literals or whole specifications.
     #[serde(skip)]
@@ -370,7 +373,11 @@ fn parse_fn<'a>(
     };
     contract.sort();
     contract.push(signature);
+    let end = next(w, i);
+    let post = !clauses.is_empty() || triples.iter().any(|(_, t)| t.post.is_some());
+    let hints = triage::Hints::collect(&outputs.keys, post, &w[i..end], &tokens.lines[i..end]);
     review.functions.push(Function {
+        hints,
         contract,
         name,
         line,
@@ -381,7 +388,7 @@ fn parse_fn<'a>(
         abstract_outputs: outputs.abstract_outputs,
         definitions: outputs.definitions,
     });
-    Ok(next(w, i))
+    Ok(end)
 }
 
 fn inherent<'a>(w: Words<'a>, start: usize) -> Option<(Owner<'a>, usize)> {

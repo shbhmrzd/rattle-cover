@@ -62,7 +62,28 @@ Conditions of the form `result.ok ≡ true → ...` or `state.new.status ≡ 0 �
 
 `s.new ≡ s.old` covers every recognized field of that record. An equality for a nested record covers only its descendants. A relation between two outputs is a mention. A whole-record predicate may leave fields unknown. If a field has several labels, the first applicable label in the [README table](../README.md#how-it-works) wins. This is a display convention, not a measure of logical strength.
 
-The scanner tokenizes a subset of Rattle and AnTT. Use spaced operators, as in the examples. Whitespace can affect AnTT names. The scanner cannot evaluate ghost code, follow arbitrary proof terms, prove that an outcome is reachable or determine which fields the body writes. It can produce both misses and false alarms.
+The scanner tokenizes a subset of Rattle and AnTT. Use spaced operators, as in the examples. Whitespace can affect AnTT names. The scanner cannot evaluate ghost code, follow arbitrary proof terms, prove that an outcome is reachable or reconstruct all effects of the function body. It can produce both misses and false alarms.
+
+## Ranking omissions
+
+`analyze --triage` gives each `unmentioned` field on each outcome exactly one reason. Unknowns, skips and covered fields keep their usual labels. The first matching rule wins.
+
+| Reason | Tier | What to check |
+| --- | --- | --- |
+| `other_outcome` | Priority | Another explicit outcome refers to this field. Check the asymmetry. Independent spec triples are excluded from this comparison. |
+| `sibling_write` | Priority | The body assigns a different field of this mutable parameter and never names this one. Would callers benefit from a preservation promise? |
+| `direct_write` | Review | The body can write this field. Check which changes callers may observe. |
+| `no_postcondition` | Backlog | There is no explicit return postcondition and the body offered no specific lead for this field. |
+| `partial_output` | Review | This outcome refers to another part of the same output. |
+| `other_output` | Review | This outcome refers to a different output, such as the IO log. |
+| `trait_member` | Review | The contract names an implementation member. This can be independent of the returned instance. |
+| `postcondition` | Review | A postcondition exists without a clear output reference on this outcome. |
+
+The body check looks for direct assignments such as `x.a = value` to a tracked top-level field. It ignores comments, literals, comparisons and compound assignments. A whole-parameter use, shadowing, a method call on the parameter itself or an unrecognized projection disables the hint for that parameter. A possible macro invocation disables body hints for the function. A read of a sibling also rules out a suggestion for that sibling. Nested paths, aliases and indirect writes are outside this heuristic.
+
+An assignment can be conditional or unreachable. Only an unconditional `sibling_write` gap outside a custom spec receives an example `ensures` clause. Check that the proposed equality is meaningful for the field type and intended on every return. The scanner never applies it. Body hints can change the ranking without affecting the written evidence or the diff.
+
+`--fail-on-priority` implies triage and exits 1 for priority rows. `--triage --fail-on-gap` shows the short list and still exits 1 for **any** gap, including the backlog. The two exit policies are mutually exclusive. Use `--gaps-only` separately for the unranked list. Invalid invocations and scans with no supported functions exit 2.
 
 ## Comparing snapshots
 
@@ -74,5 +95,6 @@ Unchanged evidence is quiet. Adding an unmentioned field to a new function or ou
 
 - `analyze --json` emits schema version 2. Each file has a path, supported functions with branches and field labels, and skipped signatures with reasons. The optional `whole_values` list on a function identifies paths with no internal field analysis. The summary counts `whole_value_outputs` once per function path. It counts unmentioned and unknown field/outcome pairs separately.
 - Optional `abstract_outputs` maps whole-value paths to `model`, `owns`, `impl_trait`, `dyn_trait`, `library` or `io_log`. The optional `trait_members` and `specs` arrays identify returned implementation members and supported spec forms. The summary counts `abstract_outputs` as a subset of whole values, `spec_functions` once per function and `unknown_only_functions` when every field label is unknown. Ghost definitions stay out of JSON.
+- `analyze --triage --json` adds a top-level `triage` object with `priority`, `review` and `backlog` counts and a `findings` array ordered by tier. Each row contains `path`, `function`, `declaration_line`, outcome `line`, `condition`, `field`, `has_postcondition`, `tier` and `reason`. Assignment hints include `write_line` and may have a `suggestion`. The three counts sum to `summary.gaps`. Rust users can call `Function::triage()` for a single function.
 - `diff --json` emits its own schema version 1. The root includes the input mode and names, summary and findings. Each finding includes a level, reason, path, function, condition, field, before and after labels, and old and new line numbers. Unavailable values are null. A line identifies the first matching guard, or the function declaration for unconditional evidence. Paths in a direct two-file comparison name the second input.
 - Output is deterministic for identical inputs. Use the process exit code to check whether the command completed or the selected policy triggered. Invalid input can terminate before a JSON document is available.

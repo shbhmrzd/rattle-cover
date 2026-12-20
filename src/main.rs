@@ -1,17 +1,23 @@
 mod compare;
 mod inputs;
-use rattle_cover::{Evidence, Review};
+use rattle_cover::{
+    triage::{Gap, Tier},
+    Evidence, Review,
+};
 use serde::Serialize;
 use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "rattle-cover analyze [PATH] [--bazel] [--json | --gaps-only] [--fail-on-gap]
+const HELP: &str = "rattle-cover analyze [PATH] [--bazel] [--json | --gaps-only] [--triage]
+    [--fail-on-gap | --fail-on-priority]
 rattle-cover diff [--git] BEFORE AFTER [--bazel] [--json | --markdown] [--fail-on POLICY]
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
 --bazel resolves local dependencies from literal BUILD.bazel rules.
 PATH defaults to the current directory. No compiler or network required.
-Exit 1 with --fail-on-gap for unmentioned fields. Exit 2 for errors or no
+--triage ranks gaps and summarizes the backlog. Add --json to see every row.
+--fail-on-priority enables triage and exits 1 for priority gaps only.
+--fail-on-gap checks all unmentioned fields. Exit 2 for errors or no
 supported functions. Unknowns are reported separately. This is not a proof.";
 
 #[derive(Serialize)]
@@ -35,14 +41,97 @@ struct Summary {
 }
 
 #[derive(Serialize)]
-struct Report {
+struct Report<'a> {
     schema_version: u8,
     summary: Summary,
-    files: Vec<FileReport>,
+    files: &'a [FileReport],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    triage: Option<Triage<'a>>,
+}
+
+#[derive(Serialize)]
+struct RankedGap<'a> {
+    path: &'a std::path::Path,
+    function: &'a str,
+    declaration_line: usize,
+    #[serde(flatten)]
+    gap: Gap<'a>,
+}
+
+#[derive(Default, Serialize)]
+struct Triage<'a> {
+    priority: usize,
+    review: usize,
+    backlog: usize,
+    findings: Vec<RankedGap<'a>>,
+}
+
+fn rank(files: &[FileReport]) -> Triage<'_> {
+    let mut t = Triage::default();
+    for file in files {
+        for function in &file.review.functions {
+            for gap in function.triage() {
+                match gap.tier {
+                    Tier::Priority => t.priority += 1,
+                    Tier::Review => t.review += 1,
+                    Tier::Backlog => t.backlog += 1,
+                }
+                t.findings.push(RankedGap {
+                    path: &file.path,
+                    function: &function.name,
+                    declaration_line: function.line,
+                    gap,
+                });
+            }
+        }
+    }
+    t.findings.sort_by_key(|r| r.gap.tier);
+    t
+}
+
+fn render_triage(t: &Triage, s: &Summary) {
+    println!(
+        "{} raw gaps | Priority {} | Review {} | Backlog {}",
+        s.gaps, t.priority, t.review, t.backlog
+    );
+    for row in &t.findings {
+        let g = &row.gap;
+        if g.tier == Tier::Backlog {
+            continue;
+        }
+        println!(
+            "\n[{}] {}:{}  {}  {}",
+            g.tier.label(),
+            row.path.display(),
+            g.line,
+            row.function,
+            g.condition
+        );
+        print!("  {} · {}", g.field, g.reason.explanation());
+        if let Some(line) = g.write_line {
+            print!(" (assignment at line {line})");
+        }
+        println!();
+        if let Some(clause) = &g.suggestion {
+            println!("  If preservation is required, consider `{clause}`");
+        }
+    }
+    if t.backlog != 0 {
+        println!(
+            "\n{} backlog gaps have no explicit postcondition or direct write signal. \
+             See --triage --json for all rows.",
+            t.backlog
+        );
+    }
+    println!(
+        "Functions {} | Unknown {} | Skipped {}",
+        s.functions, s.unknown, s.skipped
+    );
+    println!("Review suggestions only. No proof was checked.");
 }
 
 fn render(report: &Report, gaps_only: bool) {
-    for file in &report.files {
+    for file in report.files {
         for f in &file.review.functions {
             if gaps_only {
                 for b in &f.branches {
@@ -119,6 +208,8 @@ fn run() -> Result<u8, String> {
     let mut path = None;
     let mut json = false;
     let mut fail = false;
+    let mut triage = false;
+    let mut fail_priority = false;
     let mut gaps_only = false;
     let mut bazel = false;
     match args.next().as_deref() {
@@ -140,6 +231,11 @@ fn run() -> Result<u8, String> {
             "--json" => json = true,
             "--gaps-only" => gaps_only = true,
             "--fail-on-gap" => fail = true,
+            "--triage" => triage = true,
+            "--fail-on-priority" => {
+                triage = true;
+                fail_priority = true;
+            }
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(0);
@@ -150,6 +246,12 @@ fn run() -> Result<u8, String> {
     }
     if gaps_only && json {
         return Err("choose either --gaps-only or --json".into());
+    }
+    if triage && gaps_only {
+        return Err("choose either --triage or --gaps-only".into());
+    }
+    if fail && fail_priority {
+        return Err("choose either --fail-on-gap or --fail-on-priority".into());
     }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
     let paths = inputs::scan(&root, bazel)?;
@@ -189,20 +291,26 @@ fn run() -> Result<u8, String> {
     let report = Report {
         schema_version: 2,
         summary,
-        files,
+        files: &files,
+        triage: triage.then(|| rank(&files)),
     };
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
+    } else if let Some(t) = &report.triage {
+        render_triage(t, &report.summary);
     } else {
         render(&report, gaps_only);
     }
     if report.summary.functions == 0 {
         return Err("no supported functions found".into());
     }
-    Ok(u8::from(fail && report.summary.gaps > 0))
+    let priority = report.triage.is_some_and(|t| t.priority > 0);
+    Ok(u8::from(
+        (fail && report.summary.gaps > 0) || (fail_priority && priority),
+    ))
 }
 
 fn main() -> ExitCode {

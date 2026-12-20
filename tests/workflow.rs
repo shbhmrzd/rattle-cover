@@ -380,3 +380,70 @@ fn directory_comparison_takes_each_snapshots_own_bazel_types() {
     );
     s.run(&["analyze", "old/dep/src/lib.rt", "--bazel"], 2);
 }
+
+#[test]
+fn triage_json_adds_a_complete_ranked_index_to_the_raw_scan() {
+    let s = Sandbox::create();
+    s.write(
+        "p.rt",
+        "fn blank()->u8 {}\nstruct P{a:u8,b:u8}\nfn set(x:&mut P){ x.a = 0; }",
+    );
+    let raw = s.run(&["analyze", "p.rt", "--json"], 0);
+    let ranked = s.run(&["analyze", "p.rt", "--fail-on-priority", "--json"], 1);
+    let mut scan: serde_json::Value = serde_json::from_slice(&ranked.stdout).unwrap();
+    let triage = scan.as_object_mut().unwrap().remove("triage").unwrap();
+    assert_eq!(
+        scan,
+        serde_json::from_slice::<serde_json::Value>(&raw.stdout).unwrap()
+    );
+    assert_eq!(scan["summary"]["gaps"], 3);
+    for tier in ["priority", "review", "backlog"] {
+        assert_eq!(triage[tier], 1);
+    }
+    let rows = triage["findings"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["reason"], "sibling_write");
+    assert_eq!(rows[0]["path"], "p.rt");
+    assert_eq!(rows[0]["declaration_line"], 3);
+    assert_eq!(rows[0]["write_line"], 3);
+    assert_eq!(rows[1]["reason"], "direct_write");
+    assert_eq!(rows[2]["function"], "blank");
+    assert!(rows[2].get("suggestion").is_none());
+    let text = String::from_utf8(s.run(&["analyze", "p.rt", "--triage"], 0).stdout).unwrap();
+    assert!(text.contains("Priority 1 | Review 1 | Backlog 1"));
+    assert!(text.contains("ensures { x.new.b ≡ x.old.b }"));
+    assert!(!text.contains("blank"));
+}
+
+#[test]
+fn priority_is_opt_in_and_never_weakens_strict_or_diff_checks() {
+    let s = Sandbox::create();
+    s.write("before.rt", "fn read()->u8 ensures {result ≡ 0} {0}");
+    s.write("after.rt", "fn read()->u8 {0}");
+    s.run(&["analyze", "after.rt", "--fail-on-priority"], 0);
+    s.run(&["analyze", "after.rt", "--fail-on-gap", "--triage"], 1);
+    s.run(
+        &["diff", "before.rt", "after.rt", "--fail-on", "regression"],
+        1,
+    );
+    s.run(
+        &["analyze", "after.rt", "--fail-on-gap", "--fail-on-priority"],
+        2,
+    );
+    s.run(&["analyze", "after.rt", "--gaps-only", "--triage"], 2);
+    s.write("empty.rt", "fn unit() {}");
+    s.run(&["analyze", "empty.rt", "--fail-on-priority"], 2);
+}
+
+#[test]
+fn body_edits_change_priority_without_changing_contract_evidence() {
+    let s = Sandbox::create();
+    let src = "struct P{a:u8,b:u8} fn edit(x:&mut P){}";
+    s.write("before.rt", src);
+    s.write("after.rt", &src.replace("{}", "{ x.a = 0; }"));
+    s.run(&["analyze", "before.rt", "--fail-on-priority"], 0);
+    s.run(&["analyze", "after.rt", "--fail-on-priority"], 1);
+    let out = s.run(&["diff", "before.rt", "after.rt", "--json"], 0);
+    let diff: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diff["findings"], serde_json::json!([]));
+}

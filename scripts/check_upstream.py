@@ -223,6 +223,82 @@ def check_modules(report, tests, base, temp):
             raise SystemExit(f"Expected cross-file resolution of {key} to yield {fields}")
 
 
+def check_triage(report, scan, base, temp, output):
+    """Match every raw gap and try the three preservation clauses on copies."""
+    ranked = report("analyze", base, "--fail-on-priority", expected=1)
+    triage = ranked.pop("triage")
+    if ranked != scan:
+        raise SystemExit("Triage changed the raw report")
+    functions, _ = signature_sets(scan, base)
+    raw = Counter((*key, b["line"], b["condition"], field)
+                  for key, fn in functions.items() for b in fn["branches"]
+                  for field, value in b["fields"].items() if value == "unmentioned")
+    rows = triage["findings"]
+    for row in rows:
+        row["path"] = Path(row["path"]).relative_to(base).as_posix()
+    ranked_keys = Counter((r["path"], r["declaration_line"], r["function"],
+                           r["line"], r["condition"], r["field"]) for r in rows)
+    tiers = Counter(r["tier"] for r in rows)
+    if (ranked_keys != raw or len(rows) != scan["summary"]["gaps"]
+            or tiers != {"priority": 3, "review": 8, "backlog": 120}
+            or any(triage[k] != v for k, v in tiers.items())
+            or sum(not r["has_postcondition"] for r in rows) != 123
+            or len({(r["path"], r["declaration_line"], r["function"])
+                    for r in rows if not r["has_postcondition"]}) != 106
+            or len({key[:3] for key in raw}) != 113):
+        raise SystemExit(f"Unexpected gap partition: {tiers}. Check inputs and scanner.")
+    expected = {
+        ("programs/keyed/pairs/src/lib.rt", "Pair::raise", "self.new.low"),
+        ("programs/keyed/pairs/src/lib.rt", "Pair::raise", "self.new.note"),
+        ("prover/derives/indexes/src/lib.rt", "clear", "link.new.next"),
+    }
+    priority = [r for r in rows if r["tier"] == "priority"]
+    if {(r["path"], r["function"], r["field"]) for r in priority} != expected:
+        raise SystemExit("Unexpected preservation candidates")
+    repaired = temp / "repaired"
+    shutil.copytree(base, repaired)
+    for r in priority:
+        file = repaired / r["path"]
+        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        start = r["declaration_line"]
+        body = next(i for i in range(start, len(lines)) if lines[i].strip() == "{")
+        indent = lines[body].split("{")[0] + "    "
+        lines.insert(body, indent + r["suggestion"] + "\n")
+        file.write_text("".join(lines), encoding="utf-8")
+    changes = report("diff", base, repaired)["findings"]
+    improved = {(r["path"], r["function"], r["field"]) for r in changes
+                if (r["level"], r["before"], r["after"]) == ("improvement", "unmentioned", "preserved")}
+    after = report("analyze", repaired, "--fail-on-priority")
+    if (len(changes) != 3 or improved != expected or after["triage"]["priority"]
+            or after["summary"] != dict(scan["summary"], gaps=128)):
+        raise SystemExit("Suggested clauses did not isolate the three expected improvements")
+    print("Ranked all 131 gaps. Three preservation suggestions changed only the expected fields.")
+    lines = [
+        "# Reviewing the 131 omissions", "",
+        "The same 86 files yield 131 unmentioned field/outcome pairs across 113 functions. "
+        "Of these, 123 come from functions without an explicit return postcondition. "
+        "The 10 unknown pairs are counted separately.", "",
+        "The three priority rows are candidates for a stronger contract. Adding their suggested "
+        "clauses to temporary copies changes just those rows to `preserved`. This checks scanner "
+        "behavior only. See [the manual review and reproduction steps](validation.md#reviewing-omissions) "
+        "for context, including why the remaining 128 cannot be dismissed as false positives.", "",
+    ]
+    for tier in ("priority", "review", "backlog"):
+        lines.extend([f"## {tier.title()} ({tiers[tier]})", "",
+                      "| Source | Function | Outcome | Field | Reason |",
+                      "| --- | --- | --- | --- | --- |"])
+        for r in rows:
+            if r["tier"] != tier:
+                continue
+            path, line = r["path"], r["line"]
+            link = f"https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/{path}#L{line}"
+            reason = r.get("suggestion", r["reason"])
+            lines.append(f"| [{path.removesuffix('/src/lib.rt')} L{line}]({link}) | "
+                         f"`{r['function']}` | {r['condition']} | `{r['field']}` | `{reason}` |")
+        lines.append("")
+    output.write_text("\n".join(lines), encoding="utf-8")
+
+
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tests", type=Path, help="Path to rattle/tests")
@@ -231,6 +307,8 @@ def run():
     parser.add_argument("--report", type=Path, help="Write the matched comparison as Markdown")
     parser.add_argument("--v04", help="v0.4 executable for the matched 42-signature comparison")
     parser.add_argument("--abstract-report", type=Path, help="Write the 42-signature comparison")
+    parser.add_argument("--triage-report", type=Path, help="Check and list all 131 ranked omissions")
+    parser.add_argument("--v05", help="Compare the complete raw report to this v0.5 executable")
     parser.add_argument("--with-bazel", action="store_true",
                         help="Check the two remaining imports using the four original BUILD.bazel files")
     parser.add_argument("--with-modules", action="store_true",
@@ -269,6 +347,13 @@ def run():
                 compare_abstract(old, v04, scan, base, args.abstract_report)
             else:
                 compare(old, scan, base, None)
+        if args.v05:
+            v05 = json.loads(subprocess.check_output([args.v05, "analyze", base, "--json"]))
+            if scan != v05:
+                raise SystemExit("Raw report differs from v0.5")
+            print("Full raw report matches v0.5.")
+        if args.triage_report:
+            check_triage(report, scan, base, Path(temp), args.triage_report)
         if args.with_bazel:
             check_bazel(report, args.tests, base, Path(temp))
         if args.with_modules:
@@ -293,6 +378,15 @@ def run():
         expected = sorted((Path(p), f, k, "regression") for p, f, _, k in cases)
         if actual != expected:
             raise SystemExit(f"Expected {expected}, saw {actual}")
+        if args.triage_report:
+            ranked = report("analyze", changed, "--triage")["triage"]["findings"]
+            removed = {(path, name, field) for path, name, _, field in cases}
+            labels = Counter(r["tier"] for r in ranked
+                             if (Path(r["path"]).relative_to(changed).as_posix(),
+                                 r["function"], r["field"]) in removed)
+            if labels != {"backlog": len(cases)}:
+                raise SystemExit(f"Recheck the documented deletion experiment: {labels}")
+            print(f"Single-snapshot tiers for the deliberate removals: {dict(labels)}")
         print(f"Matched all {len(cases)} deliberate omissions. Identical snapshots had no findings.")
 
 
