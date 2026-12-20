@@ -15,7 +15,7 @@ cmp docs/coverage.md target/coverage.md
 cmp docs/abstract-coverage.md target/abstract-coverage.md
 ```
 
-The script selects files ending in `src/lib.rt` under `programs/` and `prover/` with sizes strictly between 300 and 50,000 bytes. At the pinned revision this produced 86 files. It compares two identical copies, removes eight specific postconditions from temporary copies and checks the exact list of findings. For a quick check without historical builds, run `python3 scripts/check_upstream.py ../rattle/rattle/tests` after building v0.5.
+The script selects files ending in `src/lib.rt` under `programs/` and `prover/` with sizes strictly between 300 and 50,000 bytes. At the pinned revision this produced 86 files. It compares two identical copies, removes eight specific postconditions from temporary copies and checks the exact list of findings. For a quick check without historical builds, run `python3 scripts/check_upstream.py ../rattle/rattle/tests` after building the current release.
 
 | Example | Expected field after removing the clause |
 | --- | --- |
@@ -27,6 +27,39 @@ The script selects files ending in `src/lib.rt` under `programs/` and `prover/` 
 | [worth](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/cards/src/lib.rt) | `result` on an opaque return |
 | [quiet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `result` inside a delegated spec |
 | [greet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `io.new` for the final log |
+
+## Reviewing omissions
+
+The [v0.6 review](triage.md) matches all 131 raw omissions by file, function, declaration line, outcome line, condition and field. Of 113 affected functions, 106 have no explicit return postcondition. They account for 123 omissions. The 10 unknown pairs stay outside the ranking.
+
+**Three candidate preservation clauses** follow from two small bodies. `Pair::raise` can assign `high` while leaving `low` and `note` alone. `clear` sets `link.value` to zero and never names `link.next`. Only `clear` already promises a final value. If callers rely on those siblings staying unchanged, an explicit equality would document it. Adding the three suggestions to temporary copies moved just those fields from `unmentioned` to `preserved`, leaving 128 omissions, 276 functions and 10 unknowns. This is a scanner experiment. No Rattle proof or upstream edit was made.
+
+**Eight more omissions need context.** The following observations come from reading the examples linked in the [review table](triage.md#review-8).
+
+| Function | Field | Why a blanket preservation or equality promise would be risky |
+| --- | --- | --- |
+| `Pair::raise` | `self.new.high` | The assignment depends on a key comparison. A useful contract would describe that choice. |
+| `twice` | `result.first.byte` | The `Seven` invariant already constrains the byte. An extra clause could duplicate the invariant. |
+| `keeps_key` | `result.memo.hits` | The custom clone resets the hit count. Promising preservation would conflict with that behavior. |
+| `keeps_key` | `result.size` | The derived clone copies the size. The written guarantee focuses on the key. Check whether size belongs in that interface. |
+| `greet` | `result` | The clause describes an IO event. A return guarantee is a separate decision. |
+| `any_suit` | `result` | The named trait member describes the implementation independently of the instance. |
+| `last_piece` | `shape.new` | Splitting can change the shape. The bound applies to the returned piece. |
+| `checked` | `result` | The postcondition concerns a nonzero scale factor. The numerical result needs its own specification. |
+
+**120 backlog items** lack an explicit return postcondition and a direct lead for that field. No ground truth establishes how many are intentional. The ranking shortens the initial reading list to 11 and makes no estimate of precision.
+
+**Deletion check.** After removing the eight clauses listed above, all eight missing references landed in the backlog when scanning the edited snapshot alone. Comparing the two snapshots found all eight regressions. A change review needs the baseline even when the priority count is zero.
+
+To repeat the review after building the release binary, run the following from the repository root. Omit the historical install and `--v05` argument to check just the current scanner and the three temporary edits.
+
+```sh
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev aea8662650829ab26cb1756c6b189e6e1e18369a --root target/v05 rattle-cover
+python3 scripts/check_upstream.py ../rattle/rattle/tests \
+  --v05 target/v05/bin/rattle-cover --triage-report target/triage.md
+cmp docs/triage.md target/triage.md
+```
 
 ## Matched results with v0.5.0
 

@@ -29,6 +29,27 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Decide which omissions to review first
+
+For a project with many unspecified outputs, start with a short list.
+
+```sh
+cargo run --locked -- analyze examples/state.rt --triage
+```
+
+```text
+1 raw gaps | Priority 1 | Review 0 | Backlog 0
+
+[priority] examples/state.rt:11  Booking::reserve  result ≡ false
+  self.new.owner · Another outcome mentions this field
+```
+
+The acceptance clause mentions the owner. Should rejection promise to preserve it? When the body assigns one field and leaves a sibling unused, the scanner can also suggest a preservation clause for that sibling. Check the intended behavior before adding it.
+
+On [86 upstream files](docs/triage.md), v0.6 found **3 preservation candidates** in two functions, **8 omissions needing context** and **120 backlog items**. The text view lists the first 11. Add `--json` to see all 131 with [reasons](docs/analysis.md#ranking-omissions). A low rank can still hide a real omission.
+
+Use `--fail-on-priority` to exit 1 for priority items alone. For a pull request, keep using `diff --fail-on regression`. A snapshot can lose the last guarantee for a function without showing any priority items. [See the deletion experiment](docs/validation.md#reviewing-omissions).
+
 ## Review a logical value
 
 In [the timer example](examples/logical.rt), a `Timer` stores minutes and seconds. Its `Model` presents a single elapsed time to callers. The `reset` contract promises zero on success. When the timer is disabled, the implementation leaves it untouched. Does the contract promise that too?
@@ -87,6 +108,7 @@ rattle-cover diff --git "$base" HEAD --fail-on regression
 | --- | --- |
 | Inspect a function and each explicit outcome | `rattle-cover analyze src/lib.rt` |
 | Locate missing fields across a project | `rattle-cover analyze . --gaps-only` |
+| Rank every omission with its reason | `rattle-cover analyze . --triage --json` |
 | Require zero unmentioned fields | `rattle-cover analyze src --fail-on-gap` |
 | Compare two files without Git | `rattle-cover diff before.rt after.rt` |
 | Compare two directory snapshots | `rattle-cover diff old/ new/ --json` |
