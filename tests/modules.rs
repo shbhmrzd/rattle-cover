@@ -225,3 +225,50 @@ fn cycle_and_ambiguous_module_paths_are_bounded() {
     ]);
     assert_eq!(r["lib.rt"].skipped.len(), 3);
 }
+
+#[test]
+fn imported_receiver_and_nested_self_use_the_impl_module() {
+    let r = project(&[
+        ("lib.rt", "mod api; mod types;"),
+        (
+            "types.rt",
+            "pub struct Slot<T>{item:T} pub struct Wrapper<T>{value:T}",
+        ),
+        (
+            "api.rt",
+            "use crate::types::{Slot as Store, Wrapper};
+        struct Key{owner:u8}
+        impl Store<Key> {
+            pub fn copy(&mut self) -> Wrapper<Self>
+                ensures { result.value.item.owner ≡ self.old.item.owner }
+                ensures { self.new ≡ self.old } {}
+        }
+        impl<T> crate::types::Slot<T> {
+            pub fn borrow(&self) -> &Self {}
+        }",
+        ),
+    ]);
+    let fs = &r["api.rt"].functions;
+    assert_eq!(fs.len(), 2);
+    assert_eq!(fs[0].name, "Store::copy");
+    let fields = &fs[0].branches[0].fields;
+    assert_eq!(fields["result.value.item.owner"], Equality);
+    assert_eq!(fields["self.new.item.owner"], Preserved);
+    assert_eq!(fs[1].name, "crate::types::Slot::borrow");
+    assert!(fs[1].whole_values.contains("result.now.item"));
+}
+
+#[test]
+fn unresolved_or_ambiguous_impl_targets_do_not_bind_to_other_crates() {
+    let r = project(&[
+        (
+            "lib.rt",
+            "mod a; mod b; use a::Id; use b::Id;
+            impl Id { fn bad()->u8 {} }
+            impl external::Id { fn other()->u8 {} }",
+        ),
+        ("a.rt", "pub struct Id{x:u8}"),
+        ("b.rt", "pub struct Id{y:u8}"),
+    ]);
+    assert!(r["lib.rt"].functions.is_empty());
+}

@@ -212,7 +212,10 @@ fn parse_fn<'a>(
     if name == "(" {
         return Ok(start + 1);
     }
-    let name = owner.map_or_else(|| name.to_string(), |o| format!("{}::{name}", o.ty[0]));
+    let name = owner.map_or_else(
+        || name.to_string(),
+        |o| format!("{}::{name}", o.path().concat()),
+    );
     let skip = |why: &str| format!("{name} at line {line}: {why}");
     let (generics, mut i) =
         binder(w, start + 2).ok_or_else(|| skip("unclosed generic parameter list"))?;
@@ -321,7 +324,7 @@ fn scan<'a>(
         if w[i] == "impl" {
             if let Some((owner, body)) = inherent(w, i) {
                 let end = next(w, body);
-                if records.local(file, owner.ty[0]) {
+                if records.declared(file, owner.path()) {
                     let mut j = body + 1;
                     while j < end - 1 {
                         j = if w[j] == "fn" {

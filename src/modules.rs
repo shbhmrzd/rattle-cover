@@ -306,7 +306,14 @@ impl<'a> Index<'a> {
         self.resolve(scope, tail, depth + 1)
     }
 
-    pub fn local(&self, file: &str, name: &str) -> bool {
+    // An inherent impl may appear in a sibling module of the type it extends.
+    pub fn declared(&self, file: &str, ty: Words<'a>) -> bool {
+        path(ty)
+            .and_then(|names| self.resolve(file, &names, 0))
+            .is_some_and(|(scope, name)| self.local(&scope, name))
+    }
+
+    fn local(&self, file: &str, name: &str) -> bool {
         self.modules[file].defs.contains_key(name)
     }
 

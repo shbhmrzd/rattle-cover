@@ -123,6 +123,7 @@ pub(crate) struct Outputs {
 
 struct Context<'a, 's> {
     file: &'s str,
+    self_ty: Option<Words<'a>>,
     free: BTreeSet<&'a str>,
     // Evaluate substitutions lazily. Phantom parameters don't require an
     // expansion and nested instantiations cannot capture a caller's binder.
@@ -180,6 +181,7 @@ impl Outputs {
                 }
                 return self.expand(index, ctx, inner, &format!("{prefix}.now"), depth + 1);
             }
+            ["Self"] => return self.expand(index, ctx, ctx.self_ty?, prefix, depth + 1),
             [n] if primitive(n) => return self.leaf(prefix, false),
             [n] if ctx.free.contains(n) => return self.leaf(prefix, true),
             [n] if ctx.args.contains_key(n) => {
@@ -218,6 +220,7 @@ impl Outputs {
         }
         let mut child = Context {
             file: &file,
+            self_ty: None,
             free: BTreeSet::new(),
             args: BTreeMap::new(),
         };
@@ -252,6 +255,12 @@ pub(crate) struct Owner<'a> {
     pub params: Words<'a>,
 }
 
+impl<'a> Owner<'a> {
+    pub fn path(self) -> Words<'a> {
+        self.ty.split(|t| *t == "<").next().unwrap_or_default()
+    }
+}
+
 impl<'a> Index<'a> {
     pub fn outputs(
         &self,
@@ -267,14 +276,12 @@ impl<'a> Index<'a> {
         }
         let ctx = Context {
             file,
+            self_ty: owner.map(|o| o.ty),
             free,
             args: BTreeMap::new(),
         };
         let mut out = Outputs::default();
-        let mut output = |ty: Words<'a>, prefix: &str| {
-            let ty = if ty == ["Self"] { owner?.ty } else { ty };
-            out.expand(self, &ctx, ty, prefix, 0)
-        };
+        let mut output = |ty: Words<'a>, prefix: &str| out.expand(self, &ctx, ty, prefix, 0);
         if !matches!(ret, [] | ["(", ")"]) {
             output(ret, "result").ok_or("unsupported result type or model")?;
         }
