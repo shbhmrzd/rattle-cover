@@ -1,0 +1,42 @@
+use std::process::{Command, Output};
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rattle-cover"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn report_is_json_and_informational_by_default() {
+    let out = run(&["analyze", "examples", "--json"]);
+    assert!(out.status.success());
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["schema_version"], 1);
+    assert_eq!(r["summary"]["gaps"], 1);
+    assert_eq!(r["summary"]["functions"], 2);
+    assert_eq!(
+        r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
+        "unmentioned"
+    );
+}
+
+#[test]
+fn opt_in_gate() {
+    let failed = run(&["analyze", "examples/booking.rt", "--fail-on-gap"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8(failed.stdout)
+        .unwrap()
+        .contains("unmentioned"));
+    assert!(
+        run(&["analyze", "--fail-on-gap", "examples/booking_fixed.rt"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn errors_are_distinct_from_gaps() {
+    for input in ["--bogus", "missing.rt", "Cargo.toml"] {
+        assert_eq!(run(&["analyze", input]).status.code(), Some(2));
+    }
+}

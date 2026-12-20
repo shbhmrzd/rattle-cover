@@ -1,0 +1,10 @@
+// Fictional booking update. Status 0 rejects, 1 commits.
+// A rejected request should preserve both the slot and its owner.
+#[total]
+pub fn reserve(slot: u64, owner: u64, id: u64) -> (u64, u64, u64)
+    ensures status { result.2 ≤ 1 }
+    ensures accepted { result.2 ≡ 1 → (result.0 ≡ slot) × (result.1 ≡ id) }
+    ensures rejected { result.2 ≡ 0 → (result.0 ≡ slot) × (result.1 ≡ owner) }
+{
+    if owner == 0 { (slot, id, 1) } else { (slot, owner, 0) }
+}
