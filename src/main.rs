@@ -4,11 +4,12 @@ use rattle_cover::{Evidence, Review};
 use serde::Serialize;
 use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "rattle-cover analyze [PATH] [--json | --gaps-only] [--fail-on-gap]
-rattle-cover diff [--git] BEFORE AFTER [--json | --markdown] [--fail-on POLICY]
+const HELP: &str = "rattle-cover analyze [PATH] [--bazel] [--json | --gaps-only] [--fail-on-gap]
+rattle-cover diff [--git] BEFORE AFTER [--bazel] [--json | --markdown] [--fail-on POLICY]
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
+--bazel resolves local dependencies from literal BUILD.bazel rules.
 PATH defaults to the current directory. No compiler or network required.
 Exit 1 with --fail-on-gap for unmentioned fields. Exit 2 for errors or no
 supported functions. Unknowns are reported separately. This is not a proof.";
@@ -119,6 +120,7 @@ fn run() -> Result<u8, String> {
     let mut json = false;
     let mut fail = false;
     let mut gaps_only = false;
+    let mut bazel = false;
     match args.next().as_deref() {
         Some("analyze") => (),
         Some("diff") => return compare::run(args),
@@ -134,6 +136,7 @@ fn run() -> Result<u8, String> {
     }
     for arg in args {
         match arg.as_str() {
+            "--bazel" => bazel = true,
             "--json" => json = true,
             "--gaps-only" => gaps_only = true,
             "--fail-on-gap" => fail = true,
@@ -149,7 +152,7 @@ fn run() -> Result<u8, String> {
         return Err("choose either --gaps-only or --json".into());
     }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
-    let paths = inputs::scan(&root)?;
+    let paths = inputs::scan(&root, bazel)?;
     if paths.is_empty() {
         return Err(format!("no .rt files in {}", root.display()));
     }

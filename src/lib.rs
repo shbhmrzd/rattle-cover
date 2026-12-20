@@ -1,4 +1,5 @@
 //! Syntactic review of return values and mutable state in Rattle contracts.
+mod bazel;
 pub mod diff;
 mod evidence;
 mod lexer;
@@ -442,8 +443,29 @@ fn scan<'a>(
 pub fn analyze_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
+    analyze_snapshot(sources, bazel::Dependencies::new())
+}
+
+/// Resolve literal local Bazel dependencies inside one source snapshot.
+/// Include BUILD.bazel and MODULE.bazel entries alongside the .rt files.
+pub fn analyze_bazel_files(
+    sources: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Review>, String> {
+    analyze_snapshot(sources, bazel::connections(sources))
+}
+
+fn analyze_snapshot(
+    sources: &BTreeMap<String, String>,
+    deps: bazel::Dependencies,
+) -> Result<BTreeMap<String, Review>, String> {
     let mut tokens = BTreeMap::new();
     for (file, src) in sources {
+        if matches!(
+            file.rsplit('/').next(),
+            Some("BUILD.bazel" | "MODULE.bazel")
+        ) {
+            continue;
+        }
         tokens.insert(
             file.clone(),
             lexer::lex(src).map_err(|e| format!("{file}: {e}"))?,
@@ -453,7 +475,7 @@ pub fn analyze_files(
         .iter()
         .map(|(k, t)| (k.clone(), t.words.as_slice()))
         .collect();
-    let index = Index::build(&words);
+    let index = Index::build(&words, deps);
     tokens
         .iter()
         .map(|(file, t)| {
@@ -468,6 +490,6 @@ pub fn analyze_files(
 pub fn analyze(source: &str) -> Result<Review, String> {
     let tokens = lexer::lex(source)?;
     let files = BTreeMap::from([("lib.rt".into(), tokens.words.as_slice())]);
-    let index = Index::build(&files);
+    let index = Index::build(&files, bazel::Dependencies::new());
     scan(&tokens, "lib.rt", &index)
 }
