@@ -1,4 +1,5 @@
 //! Syntactic review of return values and mutable state in Rattle contracts.
+pub mod diff;
 mod evidence;
 mod lexer;
 mod shapes;
@@ -18,6 +19,10 @@ pub struct Function {
     pub name: String,
     pub line: usize,
     pub branches: Vec<Branch>,
+    // Keep normalized clause text only for in-process comparison. Reports
+    // should not embed arbitrary source literals or whole specifications.
+    #[serde(skip)]
+    contract: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,21 +188,25 @@ fn parse_fn(
     let name = owner.map_or_else(|| name.to_string(), |ty| format!("{ty}::{name}"));
     let skip = |why: &str| format!("{name} at line {line}: {why}");
     let mut i = start + 2;
-    // A lifetime binder does not change the field layout. Generic type
-    // parameters, bounds, and where clauses still require type resolution.
+    // Generic inputs need no type resolution if all outputs are concrete.
+    // Keep the declared names to avoid resolving a shadowed type as a record.
+    let binder_start = i;
     if w.get(i) == Some(&"<") {
-        let mut j = i + 1;
-        while w.get(j) == Some(&"'") && w.get(j + 1).is_some() {
-            j += 2;
-            if w.get(j) != Some(&",") {
-                break;
+        let mut depth = 1;
+        i += 1;
+        while i < w.len() && depth > 0 {
+            match w[i] {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                _ => {}
             }
-            j += 1;
+            i = next(w, i);
         }
-        if w.get(j) == Some(&">") {
-            i = j + 1;
+        if depth != 0 {
+            return Err(skip("unclosed generic parameter list"));
         }
     }
+    let binder = &w[binder_start..i];
     if w.get(i) != Some(&"(") {
         review.skipped.push(skip("unsupported signature"));
         return Ok(i);
@@ -216,15 +225,18 @@ fn parse_fn(
     } else {
         &[]
     };
-    let keys = match records.outputs(params, ret, owner) {
+    let keys = match records.outputs(params, ret, owner, binder) {
         Ok(keys) => keys,
         Err(reason) => {
             review.skipped.push(skip(reason));
             return Ok(i);
         }
     };
+    let signature = w[start..i].join(" ");
+    let mut contract = Vec::new();
     let mut clauses = vec![];
     while matches!(w.get(i), Some(&"ensures" | &"requires")) {
+        let clause_start = i;
         let kind = w[i];
         let at = tokens.lines[i];
         i += 1;
@@ -239,6 +251,7 @@ fn parse_fn(
             return Err(format!("line {at}: expected {kind} clause body"));
         }
         let end = next(w, i);
+        contract.push(w[clause_start..end].join(" "));
         if kind == "ensures" {
             clauses.push((at, &w[i + 1..end - 1]));
         }
@@ -250,7 +263,10 @@ fn parse_fn(
             .push(skip("unsupported signature or contract"));
         return Ok(i);
     }
+    contract.sort();
+    contract.push(signature);
     review.functions.push(Function {
+        contract,
         name,
         line,
         branches: evaluate(keys, &clauses, line),

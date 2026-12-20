@@ -134,11 +134,16 @@ impl<'a> Records<'a> {
 
     fn output(
         &self,
+        binder: Words,
         ty: Words,
         owner: Option<&str>,
         prefix: &str,
         keys: &mut Vec<String>,
     ) -> Option<()> {
+        // A generic name can shadow a file-local declaration.
+        if ty.iter().any(|t| binder.contains(t) && self.local(t)) {
+            return None;
+        }
         match ty {
             ["Self"] => self.expand(owner?, prefix, 0, keys),
             [name] => self.expand(name, prefix, 0, keys),
@@ -154,10 +159,11 @@ impl<'a> Records<'a> {
         params: Words,
         ret: Words,
         owner: Option<&str>,
+        binder: Words,
     ) -> Result<Vec<String>, &'static str> {
         let mut keys = Vec::new();
         if !matches!(ret, [] | ["(", ")"]) {
-            self.output(ret, owner, "result", &mut keys)
+            self.output(binder, ret, owner, "result", &mut keys)
                 .ok_or("unsupported result type or model")?;
         }
         for param in parts(params) {
@@ -181,7 +187,7 @@ impl<'a> Records<'a> {
             } else {
                 ty
             };
-            self.output(ty, owner, &format!("{name}.new"), &mut keys)
+            self.output(binder, ty, owner, &format!("{name}.new"), &mut keys)
                 .ok_or("unsupported mutable type or model")?;
         }
         if keys.is_empty() {

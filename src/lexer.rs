@@ -106,9 +106,7 @@ pub fn lex(mut s: &str) -> Result<Tokens<'_>, String> {
             }
         };
         if emit || literal {
-            tokens
-                .words
-                .push(if literal { "<literal>" } else { &s[..n] });
+            tokens.words.push(&s[..n]);
             tokens.lines.push(line);
         }
         line += s[..n].bytes().filter(|b| *b == b'\n').count();

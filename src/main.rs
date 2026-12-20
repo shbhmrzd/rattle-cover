@@ -1,12 +1,12 @@
-use rattle_cover::{analyze, Evidence, Review};
+mod compare;
+mod inputs;
+use rattle_cover::{Evidence, Review};
 use serde::Serialize;
-use std::{
-    env, fs, io,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "rattle-cover analyze [PATH] [--json] [--fail-on-gap]
+const HELP: &str = "rattle-cover analyze [PATH] [--json | --gaps-only] [--fail-on-gap]
+rattle-cover diff [--git] BEFORE AFTER [--json | --markdown] [--fail-on POLICY]
+Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
 PATH defaults to the current directory. No compiler or network required.
@@ -36,24 +36,26 @@ struct Report {
     files: Vec<FileReport>,
 }
 
-fn list(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    let ty = fs::symlink_metadata(path)?.file_type();
-    if ty.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_name() != ".git" && entry.file_name() != "target" {
-                list(&entry.path(), files)?;
-            }
-        }
-    } else if ty.is_file() && path.extension().is_some_and(|e| e == "rt") {
-        files.push(path.to_path_buf());
-    }
-    Ok(())
-}
-
-fn render(report: &Report) {
+fn render(report: &Report, gaps_only: bool) {
     for file in &report.files {
         for f in &file.review.functions {
+            if gaps_only {
+                for b in &f.branches {
+                    for (k, v) in &b.fields {
+                        if *v == Evidence::Unmentioned {
+                            println!(
+                                "{}:{}  {}  {}  {} unmentioned",
+                                file.path.display(),
+                                b.line,
+                                f.name,
+                                b.condition,
+                                k
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             println!("{}:{}  {}", file.path.display(), f.line, f.name);
             for branch in &f.branches {
                 println!("  {} (line {})", branch.condition, branch.line);
@@ -61,6 +63,9 @@ fn render(report: &Report) {
                     println!("    {field:<14} {}", status.label());
                 }
             }
+        }
+        if gaps_only {
+            continue;
         }
         for reason in &file.review.skipped {
             println!("{}  skipped: {reason}", file.path.display());
@@ -79,8 +84,10 @@ fn run() -> Result<u8, String> {
     let mut path = None;
     let mut json = false;
     let mut fail = false;
+    let mut gaps_only = false;
     match args.next().as_deref() {
         Some("analyze") => (),
+        Some("diff") => return compare::run(args),
         Some("--version" | "-V") => {
             println!("rattle-cover {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
@@ -94,6 +101,7 @@ fn run() -> Result<u8, String> {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--gaps-only" => gaps_only = true,
             "--fail-on-gap" => fail = true,
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -103,18 +111,19 @@ fn run() -> Result<u8, String> {
             _ => return Err(format!("unexpected argument {arg}\n{HELP}")),
         }
     }
-    let mut paths = vec![];
+    if gaps_only && json {
+        return Err("choose either --gaps-only or --json".into());
+    }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
-    list(&root, &mut paths).map_err(|e| format!("{}: {e}", root.display()))?;
+    let paths = inputs::files(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     if paths.is_empty() {
         return Err(format!("no .rt files in {}", root.display()));
     }
-    paths.sort();
+
     let mut summary = Summary::default();
     let mut files = vec![];
     for path in paths {
-        let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let review = analyze(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        let review = inputs::read(&path)?;
         summary.functions += review.functions.len();
         summary.skipped += review.skipped.len();
         for f in &review.functions {
@@ -142,7 +151,7 @@ fn run() -> Result<u8, String> {
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        render(&report);
+        render(&report, gaps_only);
     }
     if report.summary.functions == 0 {
         return Err("no supported functions found".into());
