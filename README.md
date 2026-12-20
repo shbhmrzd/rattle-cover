@@ -16,18 +16,36 @@ The [before](examples/state_fixed.rt) and [after](examples/state.rt) files have 
 Use current stable Rust, Cargo and Git. The first build needs access to dependencies. No Rattle toolchain is required.
 
 ```sh
-cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev 33bc0e8c92a2e3b4aea0e7dca80c62d452342e40 rattle-cover
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev baf7b13210bfce569ee81d5cf05cafbb5bfe2634 rattle-cover
 rattle-cover --version
 ```
 
 To reproduce the example from source, run the following commands.
 
 ```sh
-git clone -b feature/v0.4-type-resolution https://github.com/shbhmrzd/rattle-cover.git
+git clone -b feature/v0.5-abstract-contracts https://github.com/shbhmrzd/rattle-cover.git
 cd rattle-cover
 cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
+
+## Review a logical value
+
+In [the timer example](examples/logical.rt), a `Timer` stores minutes and seconds. Its `Model` presents a single elapsed time to callers. The `reset` contract promises zero on success. When the timer is disabled, the implementation leaves it untouched. Does the contract promise that too?
+
+```sh
+cargo run --locked -- analyze examples/logical.rt --gaps-only
+```
+
+```text
+examples/logical.rt:37  reset  result ≡ false  t.new unmentioned (Model only)
+```
+
+If preserving elapsed time is required, add `ensures unchanged { result ≡ false → t.new ≡ t.old }`. This still allows changes to the stored representation as long as the logical value stays the same.
+
+Run without `--gaps-only` to see the other two functions. The `blank` specification gives an equality on the returned timer. The `start` contract mentions the returned `impl Gauge` through its reading. The scanner does not inspect the hidden implementation.
+
+**v0.5 analyzed 40 of the 42 signatures targeted after v0.4.** Of those, 38 yielded a reference or omission. Two returned only unknowns. Two more signatures still require external types. See the [42-entry report](docs/abstract-coverage.md) and [reproduction steps](docs/validation.md).
 
 ## Track generic fields across files
 
@@ -77,7 +95,7 @@ Exit code **0** means the selected policy passed, **1** means a finding met the 
 
 ## How it works
 
-For each supported function, the scanner collects result fields and the final state of mutable arguments. It groups explicit `ensures` clauses by outcome and applies unconditional constraints to every group. Reading `x.old` alone says nothing about `x.new`. The [Rattle reference](https://github.com/anthropics/rattle/blob/main/rattle/docs/REFERENCE.md) explains these values.
+For each supported function, the scanner collects result fields and the final state of mutable arguments. It groups explicit postconditions by outcome and applies unconditional constraints to every group. When a `spec` contains multiple supported triples, the scanner keeps their postconditions separate. Reading `x.old` alone says nothing about `x.new`. The [Rattle reference](https://github.com/anthropics/rattle/blob/main/rattle/docs/REFERENCE.md) explains these values.
 
 | Label | What the scanner found |
 | --- | --- |

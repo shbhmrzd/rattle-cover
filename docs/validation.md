@@ -6,12 +6,16 @@ The scanner was tested with a subset of [Rattle’s initial release](https://git
 cargo build --release --locked
 cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
   --rev 0aed6a2413927218622068d2db5399bb7e7c379b --root target/baseline rattle-cover
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev 33bc0e8c92a2e3b4aea0e7dca80c62d452342e40 --root target/v04 rattle-cover
 python3 scripts/check_upstream.py ../rattle/rattle/tests \
-  --baseline target/baseline/bin/rattle-cover --report target/coverage.md --with-modules
+  --baseline target/baseline/bin/rattle-cover --v04 target/v04/bin/rattle-cover \
+  --report target/coverage.md --abstract-report target/abstract-coverage.md --with-modules
 cmp docs/coverage.md target/coverage.md
+cmp docs/abstract-coverage.md target/abstract-coverage.md
 ```
 
-The script selects files ending in `src/lib.rt` under `programs/` and `prover/` with sizes strictly between 300 and 50,000 bytes. At the pinned revision this produced 86 files. It compares two identical copies, removes one specific postcondition in each of four temporary files and checks the exact list of findings.
+The script selects files ending in `src/lib.rt` under `programs/` and `prover/` with sizes strictly between 300 and 50,000 bytes. At the pinned revision this produced 86 files. It compares two identical copies, removes eight specific postconditions from temporary copies and checks the exact list of findings. For a quick check without historical builds, run `python3 scripts/check_upstream.py ../rattle/rattle/tests` after building v0.5.
 
 | Example | Expected field after removing the clause |
 | --- | --- |
@@ -19,6 +23,29 @@ The script selects files ending in `src/lib.rt` under `programs/` and `prover/` 
 | [clear](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/borrows/src/lib.rt) | `target.new` |
 | [replace](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/families/store/src/lib.rt) | `result` |
 | [keeps_key](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clones/claims/src/lib.rt) | `result.memo.key` |
+| [twelve](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/given/packed/src/lib.rt) | `result` on a const-generic model |
+| [worth](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/cards/src/lib.rt) | `result` on an opaque return |
+| [quiet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `result` inside a delegated spec |
+| [greet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `io.new` for the final log |
+
+## Matched results with v0.5.0
+
+The [42-entry report](abstract-coverage.md) comes from the intersection of the v0.3 and v0.4 skip lists. We excluded the 45 entries that v0.4 reported as having no supported result or mutable parameter. The two retired function pointers already fell outside the intersection. The script fixes this group **before** looking at v0.5 results and matches file, declaration line and qualified name. It fails if any of the 220 previously supported functions disappear or change their branch evidence.
+
+| What v0.5 found in the 42 targeted functions | Count |
+| --- | ---: |
+| Explicit references on every tracked output | 9 |
+| Both references and omissions | 2 |
+| Only omissions | 27 |
+| Only unknowns | 2 |
+| Unresolved imports | 2 |
+
+This gives **40/42 analyzed (95.2%)** and **38/42 with a reference or omission (90.5%)**. The 40 include 19 `impl Trait` results, eight `Model` and five `Owns` uses, three specification forms, three standard library wrappers, a mutable trait object and an IO contract. A missing reference can be intentional. In particular, the scanner cannot infer the behavior of a returned closure or iterator.
+
+- [Point::by_triple and Point::by_rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L21) relate the entire returned point to a quantified variable. The scanner reads both postconditions and reports `result.x` as unknown.
+- [ticket](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/destructors/layers/mid/src/lib.rt#L10) imports `low::Ticket`. [of_another_crate](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/imported_variants/src/lib.rt#L21) imports `spec_names::Shape`. The sample supplies no dependency mapping between crates. Guessing by a shared type name could assign an unrelated layout.
+
+On the same 86 files v0.5 analyzed **276 functions**. These comprise the original 220, the 40 targeted functions and 16 other signatures first encountered in v0.4. The 52 skips consist of 49 signatures with no supported output, one raw memory contract and the two unresolved imports. There were 323 field/outcome pairs, including 131 unmentioned and 10 unknown. All eight controlled omissions produced the expected regressions and identical copies produced no findings.
 
 ## Matched results with v0.4.0
 
@@ -49,7 +76,7 @@ Both versions reported zero findings on identical copies and exactly four regres
 
 ## Cross-file check
 
-With `--with-modules`, the script adds the 11 sibling `.rt` files from the selected source directories. It scans the same 97 files twice with v0.4, once with each file in a separate directory and once with the original layout. The first scan supported 248 functions. The second supported 250 and lost none.
+With `--with-modules`, the script adds the 11 sibling `.rt` files from the selected source directories. It scans the same 97 files twice, once with each file in a separate directory and once with the original layout. v0.5 supported 308 functions in isolation and 310 with module resolution. v0.4 supported 248 and 250 respectively. Neither version lost any functions when the files were linked.
 
 - [clone_node](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/derives/indexes/src/claims.rt#L27) imports `Node` from [lib.rt](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/derives/indexes/src/lib.rt#L19). Its postcondition equates `result.value` to the input value. The scanner follows `Id<Node>` to find `result.parent.index` unmentioned.
 - [clone_point](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/derives/indexes/src/claims.rt#L63) has an equality on `result.weight`. Its `result.arrow.to.index` path is unmentioned.
