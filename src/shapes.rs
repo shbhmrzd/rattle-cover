@@ -1,11 +1,94 @@
-//! Resolve visible output paths from declarations in this file only.
-use super::{find_top, next, Words};
+//! Resolve a type where it was declared, and its type arguments where they
+//! were supplied. This matters when two modules use the same short name.
+use super::{
+    modules::{Body, Index},
+    next, Words,
+};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) fn angle_end(w: Words, start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < w.len() {
+        match w[i] {
+            "<" => depth += 1,
+            ">" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            ";" => return None,
+            _ => (),
+        }
+        i = next(w, i);
+    }
+    None
+}
+
+pub(crate) fn binder<'a>(w: Words<'a>, start: usize) -> Option<(Words<'a>, usize)> {
+    if w.get(start) != Some(&"<") {
+        return Some((&[], start));
+    }
+    let end = angle_end(w, start)?;
+    Some((&w[start + 1..end - 1], end))
+}
+
+pub(crate) fn parts<'a>(mut w: Words<'a>) -> impl Iterator<Item = Words<'a>> {
+    std::iter::from_fn(move || {
+        if w.is_empty() {
+            return None;
+        }
+        let mut end = 0;
+        while end < w.len() && w[end] != "," {
+            end = if w[end] == "<" {
+                angle_end(w, end).unwrap_or(w.len())
+            } else {
+                next(w, end)
+            };
+        }
+        let item = &w[..end];
+        w = w.get(end + 1..).unwrap_or_default();
+        Some(item)
+    })
+}
+
+fn unborrow<'a>(w: Words<'a>) -> Words<'a> {
+    match w {
+        ["'", _, rest @ ..] => rest,
+        _ => w,
+    }
+}
+
+pub(crate) fn type_end(w: Words, mut i: usize) -> Option<usize> {
+    while w.get(i) == Some(&"&") {
+        i += 1;
+        if w.get(i) == Some(&"'") {
+            i += 2;
+        }
+        if w.get(i) == Some(&"mut") {
+            i += 1;
+        }
+    }
+    w.get(i)?;
+    i = next(w, i);
+    loop {
+        if w.get(i) == Some(&"<") {
+            i = angle_end(w, i)?;
+        }
+        if !w[i..].starts_with(&[":", ":"]) {
+            return Some(i);
+        }
+        w.get(i + 2)?;
+        i += 3;
+    }
+}
 
 fn primitive(t: &str) -> bool {
     matches!(
         t,
         "bool"
+            | "char"
             | "u8"
             | "u16"
             | "u32"
@@ -18,153 +101,182 @@ fn primitive(t: &str) -> bool {
             | "i64"
             | "i128"
             | "isize"
+            | "f32"
+            | "f64"
     )
 }
 
-fn tuple_fields(w: Words, prefix: &str) -> Option<Vec<String>> {
-    match w {
-        ["(", parts @ .., ")"] if parts.contains(&",") => {
-            let parts = parts.strip_suffix(&[","]).unwrap_or(parts);
-            let mut fields = vec![];
-            for (i, part) in parts.split(|t| *t == ",").enumerate() {
-                if !matches!(part,[ty] if primitive(ty)) {
-                    return None;
-                }
-                fields.push(format!("{prefix}.{i}"));
-            }
-            (2..=12).contains(&fields.len()).then_some(fields)
-        }
+pub(crate) fn type_params<'a>(binder: Words<'a>) -> impl Iterator<Item = &'a str> {
+    parts(binder).filter_map(|p| match p {
+        ["'" | "const" | "level", ..] => None,
+        [name, ..] => Some(*name),
         _ => None,
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Records<'a> {
-    fields: BTreeMap<&'a str, Vec<(&'a str, &'a str)>>,
-    opaque: BTreeSet<&'a str>,
-}
-
-fn parts<'a>(mut w: Words<'a>) -> impl Iterator<Item = Words<'a>> {
-    std::iter::from_fn(move || {
-        if w.is_empty() {
-            return None;
-        }
-        let end = find_top(w, ",").unwrap_or(w.len());
-        let item = &w[..end];
-        w = w.get(end + 1..).unwrap_or_default();
-        Some(item)
     })
 }
 
-fn fields<'a>(w: Words<'a>) -> Option<Vec<(&'a str, &'a str)>> {
-    let mut out = Vec::new();
-    for mut item in parts(w) {
-        while item.starts_with(&["#", "["]) {
-            item = &item[next(item, 1)..];
-        }
-        if let Some(rest) = item.strip_prefix(&["pub"]) {
-            item = if rest.first() == Some(&"(") {
-                &rest[next(rest, 0)..]
-            } else {
-                rest
-            };
-        }
-        if item.first() == Some(&"ghost") {
-            continue;
-        }
-        let [name, ":", ty] = item else {
-            return None;
-        };
-        out.push((*name, *ty));
-    }
-    (!out.is_empty()).then_some(out)
+#[derive(Default)]
+pub(crate) struct Outputs {
+    pub keys: Vec<String>,
+    pub whole: BTreeSet<String>,
+    visits: usize,
 }
 
-impl<'a> Records<'a> {
-    pub fn collect(w: Words<'a>) -> Self {
-        let mut records = Self::default();
-        let mut i = 0;
-        while i < w.len() {
-            match &w[i..] {
-                ["struct", name, "{", ..] => {
-                    let end = next(w, i + 2);
-                    if let Some(items) = fields(&w[i + 3..end - 1]) {
-                        if records.fields.insert(name, items).is_some() {
-                            records.opaque.insert(name);
-                        }
-                    }
-                    i = end;
-                }
-                ["impl", ..] => {
-                    let end = find_top(&w[i..], "{").map_or(w.len(), |n| i + n);
-                    let header = &w[i..end];
-                    if let Some(at) = header.iter().position(|t| *t == "for") {
-                        if header[..at].iter().any(|t| matches!(*t, "Model" | "Owns")) {
-                            if let Some(name) = header.get(at + 1) {
-                                records.opaque.insert(name);
-                            }
-                        }
-                    }
-                    i = if end < w.len() { next(w, end) } else { end };
-                }
-                _ => i = next(w, i),
-            }
-        }
-        records
-    }
+struct Context<'a, 's> {
+    file: &'s str,
+    free: BTreeSet<&'a str>,
+    // Evaluate substitutions lazily. Phantom parameters don't require an
+    // expansion and nested instantiations cannot capture a caller's binder.
+    args: BTreeMap<&'a str, (&'s Context<'a, 's>, Words<'a>)>,
+}
 
-    pub fn local(&self, name: &str) -> bool {
-        self.fields.contains_key(name)
-    }
-
-    fn expand(&self, ty: &str, prefix: &str, depth: usize, keys: &mut Vec<String>) -> Option<()> {
-        // Bound recursion and expansion on cyclic or highly repeated shapes.
-        if depth > 16 || keys.len() >= 4096 || self.opaque.contains(ty) {
+impl Outputs {
+    fn leaf(&mut self, prefix: &str, whole: bool) -> Option<()> {
+        if self.keys.len() >= 4096 {
             return None;
         }
-        if primitive(ty) {
-            keys.push(prefix.to_owned());
-            return Some(());
-        }
-        for (field, child) in self.fields.get(ty)? {
-            self.expand(child, &format!("{prefix}.{field}"), depth + 1, keys)?;
+        self.keys.push(prefix.into());
+        if whole {
+            self.whole.insert(prefix.into());
         }
         Some(())
     }
 
-    fn output(
-        &self,
-        binder: Words,
-        ty: Words,
-        owner: Option<&str>,
+    fn expand<'a>(
+        &mut self,
+        index: &Index<'a>,
+        ctx: &Context<'a, '_>,
+        ty: Words<'a>,
         prefix: &str,
-        keys: &mut Vec<String>,
+        depth: usize,
     ) -> Option<()> {
-        // A generic name can shadow a file-local declaration.
-        if ty.iter().any(|t| binder.contains(t) && self.local(t)) {
+        self.visits += 1;
+        if depth > 32 || self.visits > 16384 || prefix.len() > 8192 {
             return None;
         }
         match ty {
-            ["Self"] => self.expand(owner?, prefix, 0, keys),
-            [name] => self.expand(name, prefix, 0, keys),
-            _ => {
-                keys.extend(tuple_fields(ty, prefix)?);
-                Some(())
+            ["(", ")"] => return Some(()),
+            ["(", items @ .., ")"] => {
+                let fields = parts(items).collect::<Vec<_>>();
+                if !(2..=12).contains(&fields.len()) {
+                    return None;
+                }
+                for (i, part) in fields.into_iter().enumerate() {
+                    self.expand(index, ctx, part, &format!("{prefix}.{i}"), depth + 1)?;
+                }
+                return Some(());
+            }
+            ["[", .., "]"] => return self.leaf(prefix, true),
+            ["&", inner @ ..] => {
+                let inner = unborrow(inner);
+                if let Some(value) = inner.strip_prefix(&["mut"]) {
+                    // Returned loans have two endpoints in Rattle contracts.
+                    // Keep both visible so the lend and write-back facts
+                    // cannot mask one another.
+                    if !prefix.starts_with("result") {
+                        return None;
+                    }
+                    self.expand(index, ctx, value, &format!("{prefix}.old"), depth + 1)?;
+                    return self.expand(index, ctx, value, &format!("{prefix}.new"), depth + 1);
+                }
+                return self.expand(index, ctx, inner, &format!("{prefix}.now"), depth + 1);
+            }
+            [n] if primitive(n) => return self.leaf(prefix, false),
+            [n] if ctx.free.contains(n) => return self.leaf(prefix, true),
+            [n] if ctx.args.contains_key(n) => {
+                let (caller, actual) = ctx.args[n];
+                return self.expand(index, caller, actual, prefix, depth + 1);
+            }
+            _ => (),
+        }
+        let mut names = vec![*ty.first()?];
+        let mut at = 1;
+        while ty[at..].starts_with(&[":", ":"]) {
+            names.push(*ty.get(at + 2)?);
+            at += 3;
+        }
+        let (args, end) = binder(ty, at)?;
+        if end != ty.len() {
+            return None;
+        }
+        if names.len() > 1 && (ctx.free.contains(names[0]) || ctx.args.contains_key(names[0])) {
+            return self.leaf(prefix, true);
+        }
+        let (file, decl, name) = index.lookup(ctx.file, &names)?;
+        let actual = parts(args).collect::<Vec<_>>();
+        let Some(decl) = decl else {
+            return match (name, actual.len()) {
+                ("PhantomData", 1) => Some(()),
+                ("Vec" | "Option" | "Box" | "MaybeNan", 1)
+                | ("Result", 1 | 2)
+                | ("String" | "str", 0) => self.leaf(prefix, true),
+                _ => None,
+            };
+        };
+        let formals = parts(decl.params).collect::<Vec<_>>();
+        if formals.len() != actual.len() {
+            return None;
+        }
+        let mut child = Context {
+            file: &file,
+            free: BTreeSet::new(),
+            args: BTreeMap::new(),
+        };
+        for (formal, arg) in formals.into_iter().zip(actual) {
+            if let Some(var) = type_params(formal).next() {
+                child.args.insert(var, (ctx, arg));
             }
         }
+        match &decl.body {
+            Body::Enum => self.leaf(prefix, true),
+            Body::Alias(target) => self.expand(index, &child, target, prefix, depth + 1),
+            Body::Tuple(fields) => {
+                for (i, ty) in fields.iter().enumerate() {
+                    self.expand(index, &child, ty, &format!("{prefix}.field-{i}"), depth + 1)?;
+                }
+                Some(())
+            }
+            Body::Record(fields) => {
+                for (field, ty) in fields {
+                    self.expand(index, &child, ty, &format!("{prefix}.{field}"), depth + 1)?;
+                }
+                Some(())
+            }
+            Body::Unsupported => None,
+        }
     }
+}
 
+#[derive(Clone, Copy)]
+pub(crate) struct Owner<'a> {
+    pub ty: Words<'a>,
+    pub params: Words<'a>,
+}
+
+impl<'a> Index<'a> {
     pub fn outputs(
         &self,
-        params: Words,
-        ret: Words,
-        owner: Option<&str>,
-        binder: Words,
-    ) -> Result<Vec<String>, &'static str> {
-        let mut keys = Vec::new();
+        file: &str,
+        params: Words<'a>,
+        ret: Words<'a>,
+        owner: Option<Owner<'a>>,
+        generics: Words<'a>,
+    ) -> Result<Outputs, &'static str> {
+        let mut free = type_params(generics).collect::<BTreeSet<_>>();
+        if let Some(o) = owner {
+            free.extend(type_params(o.params));
+        }
+        let ctx = Context {
+            file,
+            free,
+            args: BTreeMap::new(),
+        };
+        let mut out = Outputs::default();
+        let mut output = |ty: Words<'a>, prefix: &str| {
+            let ty = if ty == ["Self"] { owner?.ty } else { ty };
+            out.expand(self, &ctx, ty, prefix, 0)
+        };
         if !matches!(ret, [] | ["(", ")"]) {
-            self.output(binder, ret, owner, "result", &mut keys)
-                .ok_or("unsupported result type or model")?;
+            output(ret, "result").ok_or("unsupported result type or model")?;
         }
         for param in parts(params) {
             let (name, ref_ty) = match param {
@@ -175,11 +287,7 @@ impl<'a> Records<'a> {
                 }
                 _ => continue,
             };
-            let ref_ty = match ref_ty {
-                ["'", _, rest @ ..] => rest,
-                _ => ref_ty,
-            };
-            let ["mut", ty @ ..] = ref_ty else {
+            let ["mut", ty @ ..] = unborrow(ref_ty) else {
                 continue;
             };
             let ty = if name == "self" && ty == ["self"] {
@@ -187,12 +295,11 @@ impl<'a> Records<'a> {
             } else {
                 ty
             };
-            self.output(binder, ty, owner, &format!("{name}.new"), &mut keys)
-                .ok_or("unsupported mutable type or model")?;
+            output(ty, &format!("{name}.new")).ok_or("unsupported mutable type or model")?;
         }
-        if keys.is_empty() {
+        if out.keys.is_empty() {
             return Err("no supported result or mutable parameter");
         }
-        Ok(keys)
+        Ok(out)
     }
 }

@@ -110,11 +110,13 @@ fn malformed_input_is_an_error() {
 }
 
 #[test]
-fn skips_complex_results_and_ignores_nested_items() {
+fn handles_option_and_nested_tuples_and_ignores_unresolved_impls() {
     let r =
         analyze("fn g()->Option<u8>{} fn h()->(u8,(u8,u8)){} impl A {fn x()->u8{}} fn a()->u8{}")
             .unwrap();
-    assert_eq!(r.skipped.len(), 2);
-    assert_eq!(r.functions.len(), 1);
-    assert_eq!(r.functions[0].name, "a");
+    assert!(r.skipped.is_empty());
+    assert_eq!(r.functions.len(), 3);
+    assert!(r.functions[0].whole_values.contains("result"));
+    assert_eq!(r.functions[1].branches[0].fields["result.1.0"], Unmentioned);
+    assert_eq!(r.functions[2].name, "a");
 }

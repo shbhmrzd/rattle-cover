@@ -174,7 +174,9 @@ impl Diff {
                 }
             }
             if let (Some(a), Some(b)) = (a, b) {
-                if self.findings.len() == start && a.contract != b.contract {
+                if self.findings.len() == start && a.whole_values != b.whole_values {
+                    self.add(row(Level::Review, "whole-value analysis scope changed"));
+                } else if self.findings.len() == start && a.contract != b.contract {
                     self.add(row(
                         Level::Review,
                         "signature or clauses changed with the same field labels",

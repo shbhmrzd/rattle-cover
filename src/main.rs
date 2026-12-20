@@ -27,6 +27,7 @@ struct Summary {
     gaps: usize,
     unknown: usize,
     skipped: usize,
+    whole_value_outputs: usize,
 }
 
 #[derive(Serialize)]
@@ -44,12 +45,17 @@ fn render(report: &Report, gaps_only: bool) {
                     for (k, v) in &b.fields {
                         if *v == Evidence::Unmentioned {
                             println!(
-                                "{}:{}  {}  {}  {} unmentioned",
+                                "{}:{}  {}  {}  {} unmentioned{}",
                                 file.path.display(),
                                 b.line,
                                 f.name,
                                 b.condition,
-                                k
+                                k,
+                                if f.whole_values.contains(k) {
+                                    " (whole value)"
+                                } else {
+                                    ""
+                                }
                             );
                         }
                     }
@@ -57,6 +63,16 @@ fn render(report: &Report, gaps_only: bool) {
                 continue;
             }
             println!("{}:{}  {}", file.path.display(), f.line, f.name);
+            if !f.whole_values.is_empty() {
+                println!(
+                    "  Whole values only: {}",
+                    f.whole_values
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             for branch in &f.branches {
                 println!("  {} (line {})", branch.condition, branch.line);
                 for (field, status) in &branch.fields {
@@ -73,8 +89,8 @@ fn render(report: &Report, gaps_only: bool) {
     }
     let s = &report.summary;
     println!(
-        "Functions {} | Branches {} | Unmentioned {} | Unknown {} | Skipped {}",
-        s.functions, s.branches, s.gaps, s.unknown, s.skipped
+        "Functions {} | Branches {} | Unmentioned {} | Unknown {} | Skipped {} | Whole values {}",
+        s.functions, s.branches, s.gaps, s.unknown, s.skipped, s.whole_value_outputs
     );
     println!("Syntactic review only. No proof was checked.");
 }
@@ -115,19 +131,20 @@ fn run() -> Result<u8, String> {
         return Err("choose either --gaps-only or --json".into());
     }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
-    let paths = inputs::files(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let paths = inputs::scan(&root)?;
     if paths.is_empty() {
         return Err(format!("no .rt files in {}", root.display()));
     }
 
     let mut summary = Summary::default();
     let mut files = vec![];
-    for path in paths {
-        let review = inputs::read(&path)?;
+    for (path, review) in paths {
+        let path = PathBuf::from(path);
         summary.functions += review.functions.len();
         summary.skipped += review.skipped.len();
         for f in &review.functions {
             summary.branches += f.branches.len();
+            summary.whole_value_outputs += f.whole_values.len();
             for b in &f.branches {
                 for status in b.fields.values() {
                     match status {

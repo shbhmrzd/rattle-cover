@@ -108,8 +108,12 @@ fn concrete_outputs_survive_generic_input_binders() {
         struct S {value:u8} fn shadow<S>()->S {}",
     )
     .unwrap();
-    assert_eq!(r.functions.len(), 2);
-    assert_eq!(r.skipped.len(), 2);
+    assert_eq!(r.functions.len(), 4);
+    assert!(r.skipped.is_empty());
+    for f in &r.functions[2..] {
+        assert!(f.whole_values.contains("result"));
+        assert!(!f.branches[0].fields.contains_key("result.value"));
+    }
     assert_eq!(r.functions[0].branches[0].fields["result"], Equality);
     assert_eq!(r.functions[1].branches[0].fields["n.new"], Equality);
 }

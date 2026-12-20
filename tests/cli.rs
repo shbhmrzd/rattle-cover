@@ -12,8 +12,8 @@ fn report_is_json_and_informational_by_default() {
     assert!(out.status.success());
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
-    assert_eq!(r["summary"]["gaps"], 2);
-    assert_eq!(r["summary"]["functions"], 4);
+    assert_eq!(r["summary"]["gaps"], 3);
+    assert_eq!(r["summary"]["functions"], 5);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"

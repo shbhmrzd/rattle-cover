@@ -2,30 +2,35 @@
 pub mod diff;
 mod evidence;
 mod lexer;
+mod modules;
 mod shapes;
 use evidence::{inspect, projection, references};
+use modules::Index;
 use serde::Serialize;
-use shapes::Records;
+use shapes::{binder, type_end, Owner};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Review {
     pub functions: Vec<Function>,
     pub skipped: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Function {
     pub name: String,
     pub line: usize,
     pub branches: Vec<Branch>,
+    /// These projections track only the value, not a concrete internal layout.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub whole_values: BTreeSet<String>,
     // Keep normalized clause text only for in-process comparison. Reports
     // should not embed arbitrary source literals or whole specifications.
     #[serde(skip)]
     contract: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Branch {
     pub condition: String,
     pub line: usize,
@@ -173,40 +178,44 @@ fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<B
     guards.into_values().collect()
 }
 
-fn parse_fn(
-    tokens: &lexer::Tokens,
+// Skip only header syntax outside the explicit postconditions. A custom
+// spec, raw memory or IO contract still requires a different analysis.
+fn qualifiers(w: Words, mut i: usize) -> usize {
+    if !matches!(w.get(i), Some(&"where" | &"logic")) {
+        return i;
+    }
+    while i < w.len() {
+        match w[i] {
+            "{" if i > 0 && w[i - 1] == "=" => i = next(w, i),
+            "{" | ";" | "requires" | "ensures" | "spec" | "always" | "ghost" | "canceled"
+            | "total_if" | "panics_only_if" => break,
+            _ => i = next(w, i),
+        }
+    }
+    i
+}
+
+fn parse_fn<'a>(
+    tokens: &'a lexer::Tokens<'a>,
     start: usize,
     review: &mut Review,
-    records: &Records,
-    owner: Option<&str>,
+    records: &Index<'a>,
+    file: &str,
+    owner: Option<Owner<'a>>,
 ) -> Result<usize, String> {
     let w = &tokens.words;
     let line = tokens.lines[start];
     let Some(&name) = w.get(start + 1) else {
         return Err(format!("line {line}: missing function name"));
     };
-    let name = owner.map_or_else(|| name.to_string(), |ty| format!("{ty}::{name}"));
-    let skip = |why: &str| format!("{name} at line {line}: {why}");
-    let mut i = start + 2;
-    // Generic inputs need no type resolution if all outputs are concrete.
-    // Keep the declared names to avoid resolving a shadowed type as a record.
-    let binder_start = i;
-    if w.get(i) == Some(&"<") {
-        let mut depth = 1;
-        i += 1;
-        while i < w.len() && depth > 0 {
-            match w[i] {
-                "<" => depth += 1,
-                ">" => depth -= 1,
-                _ => {}
-            }
-            i = next(w, i);
-        }
-        if depth != 0 {
-            return Err(skip("unclosed generic parameter list"));
-        }
+    // An alias or a constant can contain a function pointer, not a declaration.
+    if name == "(" {
+        return Ok(start + 1);
     }
-    let binder = &w[binder_start..i];
+    let name = owner.map_or_else(|| name.to_string(), |o| format!("{}::{name}", o.ty[0]));
+    let skip = |why: &str| format!("{name} at line {line}: {why}");
+    let (generics, mut i) =
+        binder(w, start + 2).ok_or_else(|| skip("unclosed generic parameter list"))?;
     if w.get(i) != Some(&"(") {
         review.skipped.push(skip("unsupported signature"));
         return Ok(i);
@@ -220,22 +229,26 @@ fn parse_fn(
             return Err(skip("missing result type"));
         }
         let start = i;
-        i = next(w, i);
+        i = type_end(w, i).ok_or_else(|| skip("incomplete result type"))?;
         &w[start..i]
     } else {
         &[]
     };
-    let keys = match records.outputs(params, ret, owner, binder) {
+    let outputs = match records.outputs(file, params, ret, owner, generics) {
         Ok(keys) => keys,
         Err(reason) => {
             review.skipped.push(skip(reason));
             return Ok(i);
         }
     };
+    i = qualifiers(w, i);
     let signature = w[start..i].join(" ");
     let mut contract = Vec::new();
     let mut clauses = vec![];
-    while matches!(w.get(i), Some(&"ensures" | &"requires")) {
+    while matches!(
+        w.get(i),
+        Some(&"ensures" | &"requires" | &"ghost" | &"total_if" | &"panics_only_if" | &"canceled")
+    ) {
         let clause_start = i;
         let kind = w[i];
         let at = tokens.lines[i];
@@ -244,7 +257,9 @@ fn parse_fn(
             review.skipped.push(skip("memory or IO contract"));
             return Ok(i);
         }
-        if w.get(i) != Some(&"{") {
+        if kind == "ghost" && w.get(i + 1) == Some(&":") {
+            i += 2;
+        } else if w.get(i) != Some(&"{") {
             i += 1;
         }
         if w.get(i) != Some(&"{") {
@@ -269,38 +284,97 @@ fn parse_fn(
         contract,
         name,
         line,
-        branches: evaluate(keys, &clauses, line),
+        branches: evaluate(outputs.keys, &clauses, line),
+        whole_values: outputs.whole,
     });
     Ok(next(w, i))
 }
 
-/// Review top-level functions and simple inherent impls of local records.
-pub fn analyze(source: &str) -> Result<Review, String> {
-    let tokens = lexer::lex(source)?;
+fn inherent<'a>(w: Words<'a>, start: usize) -> Option<(Owner<'a>, usize)> {
+    let (params, i) = binder(w, start + 1)?;
+    let end = type_end(w, i)?;
+    let body = qualifiers(w, end);
+    if w.get(body) != Some(&"{") {
+        return None;
+    }
+    Some((
+        Owner {
+            ty: &w[i..end],
+            params,
+        },
+        body,
+    ))
+}
+
+fn scan<'a>(
+    tokens: &'a lexer::Tokens<'a>,
+    file: &str,
+    records: &Index<'a>,
+) -> Result<Review, String> {
     let w = &tokens.words;
-    let records = Records::collect(w);
     let mut review = Review {
         functions: vec![],
         skipped: vec![],
     };
     let mut i = 0;
     while i < w.len() {
-        match &w[i..] {
-            ["impl", owner, "{", ..] if records.local(owner) => {
-                let end = next(w, i + 2);
-                let mut j = i + 3;
-                while j < end - 1 {
-                    if w[j] == "fn" {
-                        j = parse_fn(&tokens, j, &mut review, &records, Some(owner))?;
-                    } else {
-                        j = next(w, j);
+        if w[i] == "impl" {
+            if let Some((owner, body)) = inherent(w, i) {
+                let end = next(w, body);
+                if records.local(file, owner.ty[0]) {
+                    let mut j = body + 1;
+                    while j < end - 1 {
+                        j = if w[j] == "fn" {
+                            parse_fn(tokens, j, &mut review, records, file, Some(owner))?
+                        } else {
+                            next(w, j)
+                        };
                     }
                 }
                 i = end;
+                continue;
             }
-            ["fn", ..] => i = parse_fn(&tokens, i, &mut review, &records, None)?,
-            _ => i = next(w, i),
         }
+        i = if w[i] == "fn" {
+            parse_fn(tokens, i, &mut review, records, file, None)?
+        } else {
+            next(w, i)
+        };
     }
     Ok(review)
+}
+
+/// Review a snapshot. Keys are slash-separated relative source paths.
+/// Only modules connected by declarations can share types.
+pub fn analyze_files(
+    sources: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Review>, String> {
+    let mut tokens = BTreeMap::new();
+    for (file, src) in sources {
+        tokens.insert(
+            file.clone(),
+            lexer::lex(src).map_err(|e| format!("{file}: {e}"))?,
+        );
+    }
+    let words = tokens
+        .iter()
+        .map(|(k, t)| (k.clone(), t.words.as_slice()))
+        .collect();
+    let index = Index::build(&words);
+    tokens
+        .iter()
+        .map(|(file, t)| {
+            scan(t, file, &index)
+                .map(|r| (file.clone(), r))
+                .map_err(|e| format!("{file}: {e}"))
+        })
+        .collect()
+}
+
+/// Analyze one isolated file without loading other sources.
+pub fn analyze(source: &str) -> Result<Review, String> {
+    let tokens = lexer::lex(source)?;
+    let files = BTreeMap::from([("lib.rt".into(), tokens.words.as_slice())]);
+    let index = Index::build(&files);
+    scan(&tokens, "lib.rt", &index)
 }

@@ -1,11 +1,12 @@
 //! File and Git inputs. Git comparisons read committed blob bytes. No checkout,
 //! temporary worktree, text conversion or diff driver is needed.
-use rattle_cover::{analyze, diff::Diff, Review};
+use rattle_cover::{analyze, analyze_files, diff::Diff, Review};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -28,7 +29,25 @@ pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-pub fn read(path: &Path) -> Result<Review, String> {
+// For a direct file next to the crate entry point, load sibling modules
+// for context. Only the requested file appears in the report.
+fn read(path: &Path) -> Result<Review, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if ["lib.rt", "main.rt"]
+        .iter()
+        .any(|name| fs::symlink_metadata(parent.join(name)).is_ok_and(|m| m.is_file()))
+    {
+        let key = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid filename")?;
+        return snapshot(&local(parent)?, false)?
+            .remove(key)
+            .ok_or_else(|| format!("missing source: {}", path.display()));
+    }
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     analyze(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -83,25 +102,122 @@ fn local(root: &Path) -> Result<Tree, String> {
     let mut map = Tree::new();
     for path in files(root).map_err(|e| format!("{}: {e}", root.display()))? {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-        let name = relative.to_str().ok_or("file name is not UTF-8")?;
-        map.insert(
-            name.into(),
-            path.to_str().ok_or("path is not UTF-8")?.into(),
-        );
+        let name = relative
+            .to_str()
+            .ok_or("file name is not UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        map.insert(name, path.to_str().ok_or("path is not UTF-8")?.into());
     }
     Ok(map)
 }
 
-fn load(value: Option<&String>, from_git: bool) -> Result<Review, String> {
-    match value {
-        None => analyze(""),
-        Some(oid) if from_git => analyze(&git(&["cat-file", "blob", oid])?),
-        Some(path) => read(Path::new(path)),
+fn batch(paths: &[(&String, &String)], out: &mut Tree) -> Result<(), String> {
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    // The caller bounds each input batch to 32 object IDs.
+    let mut pipe = child.stdin.take().ok_or("missing Git input")?;
+    for (_, id) in paths {
+        writeln!(pipe, "{id}").map_err(|e| e.to_string())?;
     }
+    drop(pipe);
+    let data = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !data.status.success() {
+        return Err("could not read Git objects".into());
+    }
+    let mut bytes = data.stdout.as_slice();
+    for &(path, id) in paths {
+        let end = bytes
+            .iter()
+            .position(|b| *b == b'\n')
+            .ok_or("missing Git blob")?;
+        let header = std::str::from_utf8(&bytes[..end]).map_err(|e| e.to_string())?;
+        let size = header
+            .strip_prefix(&format!("{id} blob "))
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or("invalid Git blob header")?;
+        bytes = &bytes[end + 1..];
+        if bytes.get(size) != Some(&b'\n') {
+            return Err("incomplete Git blob".into());
+        }
+        let text =
+            std::str::from_utf8(&bytes[..size]).map_err(|_| format!("{path} is not UTF-8"))?;
+        out.insert(path.clone(), text.to_owned());
+        bytes = &bytes[size + 1..];
+    }
+    Ok(())
+}
+
+fn snapshot(tree: &Tree, git_mode: bool) -> Result<BTreeMap<String, Review>, String> {
+    let mut src = Tree::new();
+    if git_mode {
+        for paths in tree.iter().collect::<Vec<_>>().chunks(32) {
+            batch(paths, &mut src)?;
+        }
+    } else {
+        for (key, path) in tree {
+            src.insert(
+                key.clone(),
+                fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?,
+            );
+        }
+    }
+    analyze_files(&src)
+}
+
+pub fn scan(root: &Path) -> Result<BTreeMap<String, Review>, String> {
+    if fs::symlink_metadata(root).is_ok_and(|m| m.is_file())
+        && root.extension().is_some_and(|e| e == "rt")
+    {
+        return Ok(BTreeMap::from([(
+            root.to_string_lossy().into_owned(),
+            read(root)?,
+        )]));
+    }
+    let tree = local(root)?;
+    let reviews = snapshot(&tree, false)?;
+    Ok(reviews
+        .into_iter()
+        .map(|(rel, r)| (tree[&rel].clone(), r))
+        .collect())
+}
+
+// A type-only edit can change a contract in an unchanged file. Load the
+// enclosing crate on both sides, then compare only changed files or reports.
+fn affected(a: &Tree, b: &Tree) -> BTreeSet<String> {
+    let all: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+    let mut roots = BTreeSet::new();
+    for path in &all {
+        if a.get(*path) == b.get(*path) {
+            continue;
+        }
+        for dir in Path::new(path).ancestors().skip(1) {
+            let root = dir.to_string_lossy().replace('\\', "/");
+            let prefix = if root.is_empty() {
+                String::new()
+            } else {
+                format!("{root}/")
+            };
+            if ["lib.rt", "main.rt"]
+                .iter()
+                .any(|n| all.contains(&format!("{prefix}{n}")))
+            {
+                roots.insert(dir.to_path_buf());
+                break;
+            }
+        }
+    }
+    all.into_iter()
+        .filter(|p| a.get(*p) != b.get(*p) || Path::new(p).ancestors().any(|d| roots.contains(d)))
+        .cloned()
+        .collect()
 }
 
 pub fn compare(before: &str, after: &str, from_git: bool) -> Result<Diff, String> {
-    let (a, b) = if from_git {
+    let (mut a, mut b) = if from_git {
         (tree(before)?, tree(after)?)
     } else {
         let (a, b) = (Path::new(before), Path::new(after));
@@ -129,14 +245,22 @@ pub fn compare(before: &str, after: &str, from_git: bool) -> Result<Diff, String
     if !from_git && a.is_empty() && b.is_empty() {
         return Err("no .rt files to compare".into());
     }
+    if from_git {
+        let paths = affected(&a, &b);
+        a.retain(|p, _| paths.contains(p));
+        b.retain(|p, _| paths.contains(p));
+    }
+    let old = snapshot(&a, from_git).map_err(|e| format!("{before}: {e}"))?;
+    let new = snapshot(&b, from_git).map_err(|e| format!("{after}: {e}"))?;
     let mut diff = Diff::default();
+    let empty = analyze("")?;
     for path in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
-        if from_git && a.get(path) == b.get(path) {
+        let left = old.get(path).unwrap_or(&empty);
+        let right = new.get(path).unwrap_or(&empty);
+        if from_git && a.get(path) == b.get(path) && left == right {
             continue;
         }
-        let old = load(a.get(path), from_git).map_err(|e| format!("{before} {path}: {e}"))?;
-        let new = load(b.get(path), from_git).map_err(|e| format!("{after} {path}: {e}"))?;
-        diff.compare(path, &old, &new)
+        diff.compare(path, left, right)
             .map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(diff)

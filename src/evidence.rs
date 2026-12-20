@@ -1,13 +1,25 @@
 //! Track post-state paths. A read of the corresponding old state is input only.
 use super::{find_top, outer, record, uncertain, Evidence, Fields, Words};
 
+// Tuple structs use AnTT field-N names, while ordinary tuples use .N.
+fn path_end(w: Words, start: usize) -> usize {
+    let mut i = start + 1;
+    while w.get(i) == Some(&".") && i + 1 < w.len() {
+        i += 2;
+        if w[i - 1] == "field"
+            && w.get(i) == Some(&"-")
+            && w.get(i + 1)
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            i += 2;
+        }
+    }
+    i
+}
+
 pub(super) fn projection(w: Words) -> Option<String> {
     let w = outer(w);
-    if w.is_empty() || w.len().is_multiple_of(2) || !w.iter().skip(1).step_by(2).all(|t| *t == ".")
-    {
-        return None;
-    }
-    Some(w.join(""))
+    (path_end(w, 0) == w.len()).then(|| w.join(""))
 }
 
 fn in_tree(key: &str, path: &str) -> bool {
@@ -33,10 +45,7 @@ pub(super) fn references(fields: &mut Fields, term: Words, evidence: Evidence) -
     while i < term.len() {
         let name = term[i];
         let start = i;
-        i += 1;
-        while term.get(i) == Some(&".") && i + 1 < term.len() {
-            i += 2;
-        }
+        i = path_end(term, i);
         if name != "result" && !fields.keys().any(|k| k.split('.').next() == Some(name)) {
             continue;
         }
@@ -77,7 +86,9 @@ fn equality(fields: &mut Fields, lhs: Words, rhs: Words) {
         && !rhs.contains(&"≡")
         && !references(fields, rhs, Evidence::Mentioned)
     {
-        record(fields, &k, Evidence::Equality);
+        // An equality for a complete record also constrains its descendants.
+        // Opaque predicate calls remain unknown.
+        mark_tree(fields, &k, Evidence::Equality);
     }
 }
 

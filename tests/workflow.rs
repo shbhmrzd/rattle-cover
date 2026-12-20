@@ -142,3 +142,77 @@ fn markdown_keeps_file_names_inside_table_cells() {
     assert!(text.contains("result.1 unmentioned"));
     assert!(!text.contains("result.0"));
 }
+
+#[test]
+fn type_only_edits_reanalyze_unchanged_callers_in_git() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    repo.write("src/lib.rt", "mod models; mod api;");
+    repo.write("src/models.rt", "pub struct Slot<T>{pub item:T}");
+    repo.write(
+        "src/api.rt",
+        "use crate::models::Slot; fn f()->Slot<u8> ensures {result.item ≡ 0} {}",
+    );
+    repo.write("unrelated/src/lib.rt", "fn invalid() {");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "base"]);
+    repo.write(
+        "src/models.rt",
+        "pub struct Slot<T>{pub item:T, pub owner:u32}",
+    );
+    repo.git(&["commit", "-qam", "add field only"]);
+    repo.write("src/models.rt", "uncommitted {");
+    let out = repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--json",
+            "--fail-on",
+            "regression",
+        ],
+        1,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["regressions"], 1);
+    assert_eq!(report["findings"][0]["field"], "result.owner");
+    assert_eq!(report["findings"][0]["path"], "src/api.rt");
+}
+
+#[test]
+fn directory_snapshots_resolve_their_own_definitions() {
+    let s = Sandbox::create();
+    for folder in ["before", "after"] {
+        s.write(
+            &format!("{folder}/lib.rt"),
+            "mod state; fn get()->state::Item<u64> ensures {result.id ≡ 0} {}",
+        );
+    }
+    s.write("before/state.rt", "pub struct Item<T>{id:T}");
+    s.write("after/state.rt", "pub struct Item<T>{id:T, count:u8}");
+    let a = s.run(&["analyze", "after", "--gaps-only", "--fail-on-gap"], 1);
+    assert!(String::from_utf8(a.stdout)
+        .unwrap()
+        .contains("result.count"));
+    s.run(&["diff", "before", "after", "--fail-on", "regression"], 1);
+}
+
+#[test]
+fn direct_file_reports_only_that_file_with_adjacent_context() {
+    let repo = Sandbox::create();
+    repo.write("lib.rt", "mod store; mod api; fn unrelated()->u8{}");
+    repo.write("store.rt", "pub struct Row {pub key:u64,pub valid:bool}");
+    repo.write(
+        "api.rt",
+        "use crate::store::Row; fn api()->Row ensures { result.key ≡ 1 } {}",
+    );
+    let out = repo.run(&["analyze", "api.rt", "--json", "--fail-on-gap"], 1);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["functions"], 1);
+    assert_eq!(
+        v["files"][0]["functions"][0]["branches"][0]["fields"]["result.valid"],
+        "unmentioned"
+    );
+    assert_eq!(v["files"][0]["path"], "api.rt");
+}
