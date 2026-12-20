@@ -1,0 +1,9 @@
+pub struct Slot<T> {
+    pub item: T,
+    pub version: u64,
+}
+
+pub struct Ticket {
+    pub id: u64,
+    pub owner: u64,
+}

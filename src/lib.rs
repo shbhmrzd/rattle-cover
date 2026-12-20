@@ -1,22 +1,71 @@
-//! Syntactic review of explicit Rattle result projections, not a proof checker.
+//! Syntactic review of return values and mutable state in Rattle contracts.
+pub mod diff;
+mod evidence;
 mod lexer;
+mod modules;
+mod shapes;
+mod spec;
+use evidence::{inspect, projection, references};
+use modules::Index;
 use serde::Serialize;
+use shapes::{binder, type_end, Owner};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Review {
     pub functions: Vec<Function>,
     pub skipped: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AbstractKind {
+    Model,
+    Owns,
+    ImplTrait,
+    DynTrait,
+    Library,
+    IoLog,
+}
+
+impl AbstractKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Owns => "Owns",
+            Self::ImplTrait => "impl Trait",
+            Self::DynTrait => "dyn Trait",
+            Self::Library => "library value",
+            Self::IoLog => "IO log",
+        }
+    }
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Function {
     pub name: String,
     pub line: usize,
     pub branches: Vec<Branch>,
+    /// These projections track only the value, not a concrete internal layout.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub whole_values: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub abstract_outputs: BTreeMap<String, AbstractKind>,
+    /// Named members of the returned implementation are distinct from its value.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub trait_members: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<String>,
+    #[serde(skip)]
+    definitions: BTreeMap<String, Arc<str>>,
+    // Keep normalized clause text only for in-process comparison. Reports
+    // should not embed arbitrary source literals or whole specifications.
+    #[serde(skip)]
+    contract: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, PartialEq)]
 pub struct Branch {
     pub condition: String,
     pub line: usize,
@@ -30,6 +79,7 @@ pub enum Evidence {
     Unknown,
     Mentioned,
     Equality,
+    Preserved,
     Selector,
 }
 
@@ -40,6 +90,7 @@ impl Evidence {
             Self::Unknown => "unknown",
             Self::Mentioned => "mentioned",
             Self::Equality => "equality",
+            Self::Preserved => "preserved",
             Self::Selector => "selector",
         }
     }
@@ -86,51 +137,6 @@ fn find_top(w: Words, op: &str) -> Option<usize> {
     None
 }
 
-fn primitive(t: &str) -> bool {
-    matches!(
-        t,
-        "bool"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-    )
-}
-
-fn shape(w: Words) -> Option<Vec<String>> {
-    match w {
-        [t] if primitive(t) => Some(vec!["result".into()]),
-        ["(", parts @ .., ")"] if parts.contains(&",") => {
-            let parts = parts.strip_suffix(&[","]).unwrap_or(parts);
-            let mut fields = vec![];
-            for (i, part) in parts.split(|t| *t == ",").enumerate() {
-                if !matches!(part,[ty] if primitive(ty)) {
-                    return None;
-                }
-                fields.push(format!("result.{i}"));
-            }
-            Some(fields)
-        }
-        _ => None,
-    }
-}
-
-fn projection(w: Words) -> Option<String> {
-    match outer(w) {
-        ["result"] => Some("result".to_string()),
-        ["result", ".", field] => Some(format!("result.{field}")),
-        _ => None,
-    }
-}
-
 type Fields = BTreeMap<String, Evidence>;
 
 fn record(fields: &mut Fields, field: &str, value: Evidence) {
@@ -145,60 +151,10 @@ fn uncertain(fields: &mut Fields) {
     }
 }
 
-// An unsupported predicate about a single projection must not hide gaps
-// on unrelated fields. A reference to the entire tuple may affect them all.
-fn references(fields: &mut Fields, term: Words, evidence: Evidence) {
-    for (i, word) in term.iter().enumerate() {
-        if *word != "result" {
-            continue;
-        }
-        let len = if term.get(i + 1) == Some(&".") { 3 } else { 1 };
-        let key = term.get(i..i + len).and_then(projection);
-        match key {
-            Some(k) if fields.contains_key(&k) => record(fields, &k, evidence),
-            _ => uncertain(fields),
-        }
-    }
-}
-
-fn inspect(fields: &mut Fields, expr: Words) {
-    let expr = outer(expr);
-    if expr.is_empty() {
-        uncertain(fields);
-        return;
-    }
-    if expr.contains(&"⊎") || expr.contains(&"→") {
-        references(fields, expr, Evidence::Unknown);
-        return;
-    }
-    let mut start = 0;
-    loop {
-        let rest = &expr[start..];
-        let end = find_top(rest, "×").unwrap_or(rest.len());
-        let term = outer(&rest[..end]);
-        references(fields, term, Evidence::Mentioned);
-        // Only count simple, direct equalities. A cited field may still be
-        // underconstrained, even when it occurs on one side of an equality.
-        if let Some(pos) = find_top(term, "≡") {
-            let (a, b) = (outer(&term[..pos]), outer(&term[pos + 1..]));
-            for (lhs, rhs) in [(a, b), (b, a)] {
-                if let Some(k) = projection(lhs) {
-                    if !rhs.is_empty() && !rhs.contains(&"result") && !rhs.contains(&"≡") {
-                        record(fields, &k, Evidence::Equality);
-                    }
-                }
-            }
-        }
-        if end == rest.len() {
-            break;
-        }
-        start += end + 1;
-    }
-}
-
-fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<Branch> {
+fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Branch> {
     let mut base: Fields = keys
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|k| (k, Evidence::Unmentioned))
         .collect();
     let mut guards: BTreeMap<String, Branch> = BTreeMap::new();
@@ -258,51 +214,128 @@ fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<B
     guards.into_values().collect()
 }
 
-fn parse_fn(tokens: &lexer::Tokens, start: usize, review: &mut Review) -> Result<usize, String> {
+// Skip bounds, including braced level expressions, without reading a body.
+fn qualifiers(w: Words, mut i: usize) -> usize {
+    if !matches!(w.get(i), Some(&"where" | &"logic")) {
+        return i;
+    }
+    while i < w.len() {
+        match w[i] {
+            "{" if i > 0 && w[i - 1] == "=" => i = next(w, i),
+            "{" | ";" | "requires" | "ensures" | "spec" | "always" | "ghost" | "canceled"
+            | "total_if" | "panics_only_if" => break,
+            _ => i = next(w, i),
+        }
+    }
+    i
+}
+
+fn parse_fn<'a>(
+    tokens: &'a lexer::Tokens<'a>,
+    start: usize,
+    review: &mut Review,
+    records: &Index<'a>,
+    file: &str,
+    owner: Option<Owner<'a>>,
+) -> Result<usize, String> {
     let w = &tokens.words;
     let line = tokens.lines[start];
     let Some(&name) = w.get(start + 1) else {
         return Err(format!("line {line}: missing function name"));
     };
+    // An alias or a constant can contain a function pointer, not a declaration.
+    if name == "(" {
+        return Ok(start + 1);
+    }
+    let name = owner.map_or_else(
+        || name.to_string(),
+        |o| format!("{}::{name}", o.path().concat()),
+    );
     let skip = |why: &str| format!("{name} at line {line}: {why}");
-    let mut i = start + 2;
+    let (generics, mut i) =
+        binder(w, start + 2).ok_or_else(|| skip("unclosed generic parameter list"))?;
     if w.get(i) != Some(&"(") {
         review.skipped.push(skip("unsupported signature"));
         return Ok(i);
     }
-    i = next(w, i);
-    if w.get(i) != Some(&"->") {
-        review.skipped.push(skip("no explicit result"));
-        return Ok(i);
-    }
-    i += 1;
-    if i >= w.len() {
-        return Err(skip("missing result type"));
-    }
     let end = next(w, i);
-    let Some(keys) = shape(&w[i..end]) else {
-        review.skipped.push(skip("unsupported result type"));
-        return Ok(end);
-    };
+    let params = &w[i + 1..end - 1];
     i = end;
+    let ret = if w.get(i) == Some(&"->") {
+        i += 1;
+        if i >= w.len() {
+            return Err(skip("missing result type"));
+        }
+        let start = i;
+        i = type_end(w, i).ok_or_else(|| skip("incomplete result type"))?;
+        &w[start..i]
+    } else {
+        &[]
+    };
+    let mut outputs = match records.outputs(file, params, ret, owner, generics) {
+        Ok(keys) => keys,
+        Err(reason) => {
+            let imported = records.unresolved_import(file, ret);
+            let message = match imported {
+                Some(path) => format!("unresolved imported result type {path}"),
+                None => reason.to_owned(),
+            };
+            review.skipped.push(skip(&message));
+            return Ok(i);
+        }
+    };
+    i = qualifiers(w, i);
+    let signature = w[start..i].join(" ");
+    let mut contract = Vec::new();
     let mut clauses = vec![];
-    while matches!(w.get(i), Some(&"ensures" | &"requires")) {
+    let mut triples = Vec::new();
+    let mut io = false;
+    while matches!(
+        w.get(i),
+        Some(
+            &"spec"
+                | &"always"
+                | &"ensures"
+                | &"requires"
+                | &"ghost"
+                | &"total_if"
+                | &"panics_only_if"
+                | &"canceled"
+        )
+    ) {
+        let clause_start = i;
         let kind = w[i];
         let at = tokens.lines[i];
         i += 1;
-        if w.get(i) == Some(&"*") || w.get(i) == Some(&"io") {
-            review.skipped.push(skip("memory or IO contract"));
+        if w.get(i) == Some(&"*") {
+            review.skipped.push(skip("raw memory contract"));
             return Ok(i);
         }
-        if w.get(i) != Some(&"{") {
+        let is_io = w.get(i) == Some(&"io");
+        io |= is_io;
+        if (kind == "always" && !is_io) || (kind == "spec" && w.get(i) != Some(&"{")) {
+            review.skipped.push(skip("unsupported contract form"));
+            return Ok(i);
+        }
+        if kind == "ghost" && w.get(i + 1) == Some(&":") {
+            i += 2;
+        } else if w.get(i) != Some(&"{") {
             i += 1;
         }
         if w.get(i) != Some(&"{") {
             return Err(format!("line {at}: expected {kind} clause body"));
         }
         let end = next(w, i);
+        contract.push(w[clause_start..end].join(" "));
+        let body = &w[i + 1..end - 1];
         if kind == "ensures" {
-            clauses.push((at, &w[i + 1..end - 1]));
+            clauses.push((at, body));
+        } else if kind == "spec" {
+            let Some(parsed) = spec::parse(body, params).filter(|_| triples.is_empty()) else {
+                review.skipped.push(skip("unrecognized spec contract"));
+                return Ok(end);
+            };
+            triples.extend(parsed.into_iter().map(|t| (at, t)));
         }
         i = end;
     }
@@ -312,28 +345,129 @@ fn parse_fn(tokens: &lexer::Tokens, start: usize, review: &mut Review) -> Result
             .push(skip("unsupported signature or contract"));
         return Ok(i);
     }
+    if io
+        && (params.contains(&"io")
+            || outputs
+                .abstract_leaf("io.new", AbstractKind::IoLog)
+                .is_none())
+    {
+        review.skipped.push(skip("ambiguous or unsupported IO log"));
+        return Ok(i);
+    }
+    if outputs.keys.is_empty() {
+        review
+            .skipped
+            .push(skip("no supported result or mutable parameter"));
+        return Ok(i);
+    }
+    let Ok((branches, trait_members)) = spec::outcomes(&outputs.keys, &clauses, &triples, line)
+    else {
+        review
+            .skipped
+            .push(skip("spec does not delegate to written ensures"));
+        return Ok(i);
+    };
+    contract.sort();
+    contract.push(signature);
     review.functions.push(Function {
-        name: name.into(),
+        contract,
+        name,
         line,
-        branches: evaluate(keys, &clauses, line),
+        branches,
+        trait_members,
+        specs: triples.iter().map(|(_, t)| t.kind.to_string()).collect(),
+        whole_values: outputs.whole,
+        abstract_outputs: outputs.abstract_outputs,
+        definitions: outputs.definitions,
     });
     Ok(next(w, i))
 }
 
-/// Review free functions at file scope. Nested items are intentionally skipped.
-pub fn analyze(source: &str) -> Result<Review, String> {
-    let tokens = lexer::lex(source)?;
+fn inherent<'a>(w: Words<'a>, start: usize) -> Option<(Owner<'a>, usize)> {
+    let (params, i) = binder(w, start + 1)?;
+    let end = type_end(w, i)?;
+    let body = qualifiers(w, end);
+    if w.get(body) != Some(&"{") {
+        return None;
+    }
+    Some((
+        Owner {
+            ty: &w[i..end],
+            params,
+        },
+        body,
+    ))
+}
+
+fn scan<'a>(
+    tokens: &'a lexer::Tokens<'a>,
+    file: &str,
+    records: &Index<'a>,
+) -> Result<Review, String> {
+    let w = &tokens.words;
     let mut review = Review {
         functions: vec![],
         skipped: vec![],
     };
     let mut i = 0;
-    while i < tokens.words.len() {
-        if tokens.words[i] == "fn" {
-            i = parse_fn(&tokens, i, &mut review)?;
-        } else {
-            i = next(&tokens.words, i);
+    while i < w.len() {
+        if w[i] == "impl" {
+            if let Some((owner, body)) = inherent(w, i) {
+                let end = next(w, body);
+                if records.declared(file, owner.path()) {
+                    let mut j = body + 1;
+                    while j < end - 1 {
+                        j = if w[j] == "fn" {
+                            parse_fn(tokens, j, &mut review, records, file, Some(owner))?
+                        } else {
+                            next(w, j)
+                        };
+                    }
+                }
+                i = end;
+                continue;
+            }
         }
+        i = if w[i] == "fn" {
+            parse_fn(tokens, i, &mut review, records, file, None)?
+        } else {
+            next(w, i)
+        };
     }
     Ok(review)
+}
+
+/// Review a snapshot. Keys are slash-separated relative source paths.
+/// Only modules connected by declarations can share types.
+pub fn analyze_files(
+    sources: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Review>, String> {
+    let mut tokens = BTreeMap::new();
+    for (file, src) in sources {
+        tokens.insert(
+            file.clone(),
+            lexer::lex(src).map_err(|e| format!("{file}: {e}"))?,
+        );
+    }
+    let words = tokens
+        .iter()
+        .map(|(k, t)| (k.clone(), t.words.as_slice()))
+        .collect();
+    let index = Index::build(&words);
+    tokens
+        .iter()
+        .map(|(file, t)| {
+            scan(t, file, &index)
+                .map(|r| (file.clone(), r))
+                .map_err(|e| format!("{file}: {e}"))
+        })
+        .collect()
+}
+
+/// Analyze one isolated file without loading other sources.
+pub fn analyze(source: &str) -> Result<Review, String> {
+    let tokens = lexer::lex(source)?;
+    let files = BTreeMap::from([("lib.rt".into(), tokens.words.as_slice())]);
+    let index = Index::build(&files);
+    scan(&tokens, "lib.rt", &index)
 }

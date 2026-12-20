@@ -13,3 +13,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run the composite action against the first commit
+        uses: ./
+        with:
+          base: e597a4d57136dec0cfb1d576610368352ddceefe
+          head: HEAD
+          fail-on: never

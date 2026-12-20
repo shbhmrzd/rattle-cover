@@ -1,0 +1,22 @@
+name: Rattle contract review
+description: Compare committed Rattle contracts and write findings to the GitHub job summary.
+inputs:
+  base:
+    description: Base commit or ref available in the local checkout
+    required: true
+  head:
+    description: Proposed commit or ref available in the local checkout
+    default: HEAD
+  fail-on:
+    description: "Policy threshold (never, regression or review)"
+    default: never
+runs:
+  using: composite
+  steps:
+    - name: Compare Rattle contracts
+      shell: bash
+      env:
+        RATTLE_BASE: ${{ inputs.base }}
+        RATTLE_HEAD: ${{ inputs.head }}
+        RATTLE_POLICY: ${{ inputs.fail-on }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/review.sh"

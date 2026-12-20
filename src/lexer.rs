@@ -98,6 +98,16 @@ pub fn lex(mut s: &str) -> Result<Tokens<'_>, String> {
             }
             if s.starts_with("->") {
                 2
+            } else if let Some(rest) = s
+                .strip_prefix("result-")
+                .filter(|r| r.starts_with(char::is_alphabetic))
+            {
+                // AnTT result-Trait.member names the implementation, not a
+                // projection of result. Keep spaced arithmetic unchanged.
+                "result-".len()
+                    + rest
+                        .find(|x: char| !x.is_alphanumeric() && x != '_')
+                        .unwrap_or(rest.len())
             } else if c.is_alphanumeric() || c == '_' {
                 s.find(|x: char| !x.is_alphanumeric() && x != '_')
                     .unwrap_or(s.len())
@@ -106,9 +116,7 @@ pub fn lex(mut s: &str) -> Result<Tokens<'_>, String> {
             }
         };
         if emit || literal {
-            tokens
-                .words
-                .push(if literal { "<literal>" } else { &s[..n] });
+            tokens.words.push(&s[..n]);
             tokens.lines.push(line);
         }
         line += s[..n].bytes().filter(|b| *b == b'\n').count();

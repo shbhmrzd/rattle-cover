@@ -1,0 +1,17 @@
+// Scanner fixture. The rejection clause forgets the ticket owner.
+pub mod types;
+use crate::types::{Slot, Ticket};
+type Booking = Slot<Ticket>;
+
+pub fn reserve(b: &mut Booking, who: u64) -> bool
+    ensures version { b.new.version ≡ b.old.version }
+    ensures accepted { result ≡ true → (b.new.item.id ≡ b.old.item.id) × (b.new.item.owner ≡ who) }
+    ensures rejected { result ≡ false → b.new.item.id ≡ b.old.item.id }
+{
+    if b.item.owner == 0 {
+        b.item.owner = who;
+        true
+    } else {
+        false
+    }
+}

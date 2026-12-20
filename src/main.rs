@@ -1,14 +1,14 @@
-use rattle_cover::{analyze, Evidence, Review};
+mod compare;
+mod inputs;
+use rattle_cover::{Evidence, Review};
 use serde::Serialize;
-use std::{
-    env, fs, io,
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "rattle-cover analyze [PATH] [--json] [--fail-on-gap]
+const HELP: &str = "rattle-cover analyze [PATH] [--json | --gaps-only] [--fail-on-gap]
+rattle-cover diff [--git] BEFORE AFTER [--json | --markdown] [--fail-on POLICY]
+Run rattle-cover diff --help for comparison policies.
 
-Review explicit result fields in top-level .rt function contracts.
+Review return values and mutable state in .rt contracts.
 PATH defaults to the current directory. No compiler or network required.
 Exit 1 with --fail-on-gap for unmentioned fields. Exit 2 for errors or no
 supported functions. Unknowns are reported separately. This is not a proof.";
@@ -27,6 +27,10 @@ struct Summary {
     gaps: usize,
     unknown: usize,
     skipped: usize,
+    whole_value_outputs: usize,
+    abstract_outputs: usize,
+    spec_functions: usize,
+    unknown_only_functions: usize,
 }
 
 #[derive(Serialize)]
@@ -36,25 +40,51 @@ struct Report {
     files: Vec<FileReport>,
 }
 
-fn list(path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-    let ty = fs::symlink_metadata(path)?.file_type();
-    if ty.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            if entry.file_name() != ".git" && entry.file_name() != "target" {
-                list(&entry.path(), files)?;
-            }
-        }
-    } else if ty.is_file() && path.extension().is_some_and(|e| e == "rt") {
-        files.push(path.to_path_buf());
-    }
-    Ok(())
-}
-
-fn render(report: &Report) {
+fn render(report: &Report, gaps_only: bool) {
     for file in &report.files {
         for f in &file.review.functions {
+            if gaps_only {
+                for b in &f.branches {
+                    for (k, v) in &b.fields {
+                        if *v == Evidence::Unmentioned {
+                            println!(
+                                "{}:{}  {}  {}  {} unmentioned{}",
+                                file.path.display(),
+                                b.line,
+                                f.name,
+                                b.condition,
+                                k,
+                                match f.abstract_outputs.get(k) {
+                                    Some(kind) => format!(" ({} only)", kind.label()),
+                                    None if f.whole_values.contains(k) => " (whole value)".into(),
+                                    None => String::new(),
+                                }
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             println!("{}:{}  {}", file.path.display(), f.line, f.name);
+            if !f.specs.is_empty() {
+                println!("  Spec: {}", f.specs.join(", "));
+            }
+            for member in &f.trait_members {
+                println!("  Returned trait member: {member}");
+            }
+            if !f.whole_values.is_empty() {
+                println!(
+                    "  Whole values only: {}",
+                    f.whole_values
+                        .iter()
+                        .map(|k| match f.abstract_outputs.get(k) {
+                            Some(kind) => format!("{k} ({})", kind.label()),
+                            None => k.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             for branch in &f.branches {
                 println!("  {} (line {})", branch.condition, branch.line);
                 for (field, status) in &branch.fields {
@@ -62,15 +92,24 @@ fn render(report: &Report) {
                 }
             }
         }
+        if gaps_only {
+            continue;
+        }
         for reason in &file.review.skipped {
             println!("{}  skipped: {reason}", file.path.display());
         }
     }
     let s = &report.summary;
     println!(
-        "Functions {} | Branches {} | Unmentioned {} | Unknown {} | Skipped {}",
-        s.functions, s.branches, s.gaps, s.unknown, s.skipped
+        "Functions {} | Branches {} | Unmentioned {} | Unknown {} | Skipped {} | Whole values {}",
+        s.functions, s.branches, s.gaps, s.unknown, s.skipped, s.whole_value_outputs
     );
+    if s.abstract_outputs + s.spec_functions + s.unknown_only_functions > 0 {
+        println!(
+            "Abstract outputs {} | Functions with spec {} | Functions with only unknowns {}",
+            s.abstract_outputs, s.spec_functions, s.unknown_only_functions
+        );
+    }
     println!("Syntactic review only. No proof was checked.");
 }
 
@@ -79,8 +118,10 @@ fn run() -> Result<u8, String> {
     let mut path = None;
     let mut json = false;
     let mut fail = false;
+    let mut gaps_only = false;
     match args.next().as_deref() {
         Some("analyze") => (),
+        Some("diff") => return compare::run(args),
         Some("--version" | "-V") => {
             println!("rattle-cover {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
@@ -94,6 +135,7 @@ fn run() -> Result<u8, String> {
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--gaps-only" => gaps_only = true,
             "--fail-on-gap" => fail = true,
             "--help" | "-h" => {
                 println!("{HELP}");
@@ -103,22 +145,32 @@ fn run() -> Result<u8, String> {
             _ => return Err(format!("unexpected argument {arg}\n{HELP}")),
         }
     }
-    let mut paths = vec![];
+    if gaps_only && json {
+        return Err("choose either --gaps-only or --json".into());
+    }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
-    list(&root, &mut paths).map_err(|e| format!("{}: {e}", root.display()))?;
+    let paths = inputs::scan(&root)?;
     if paths.is_empty() {
         return Err(format!("no .rt files in {}", root.display()));
     }
-    paths.sort();
+
     let mut summary = Summary::default();
     let mut files = vec![];
-    for path in paths {
-        let source = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let review = analyze(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+    for (path, review) in paths {
+        let path = PathBuf::from(path);
         summary.functions += review.functions.len();
         summary.skipped += review.skipped.len();
         for f in &review.functions {
             summary.branches += f.branches.len();
+            summary.whole_value_outputs += f.whole_values.len();
+            summary.abstract_outputs += f.abstract_outputs.len();
+            summary.spec_functions += usize::from(!f.specs.is_empty());
+            summary.unknown_only_functions += usize::from(
+                f.branches
+                    .iter()
+                    .flat_map(|b| b.fields.values())
+                    .all(|v| *v == Evidence::Unknown),
+            );
             for b in &f.branches {
                 for status in b.fields.values() {
                     match status {
@@ -132,7 +184,7 @@ fn run() -> Result<u8, String> {
         files.push(FileReport { path, review });
     }
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         summary,
         files,
     };
@@ -142,7 +194,7 @@ fn run() -> Result<u8, String> {
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        render(&report);
+        render(&report, gaps_only);
     }
     if report.summary.functions == 0 {
         return Err("no supported functions found".into());

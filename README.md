@@ -1,74 +1,118 @@
 # rattle-cover
 
-Find returned fields that disappear from a [Rattle](https://github.com/anthropics/rattle) contract on one outcome. A small, unofficial Rust CLI for reviewing explicit `ensures` clauses.
+**Which fields did this change stop promising to preserve?** Review a [Rattle](https://github.com/anthropics/rattle) contract by outcome, compare two versions and catch newly missing guarantees in pull requests.
 
-Consider a booking request that returns a slot, an owner and a status. On success, the contract specifies the new owner. On rejection, it says the slot stays the same. **What happens to the previous owner?**
-
-```rust
-ensures accepted { result.2 ≡ 1 → (result.0 ≡ slot) × (result.1 ≡ id) }
-ensures rejected { result.2 ≡ 0 → result.0 ≡ slot }
-```
-
-All three fields appear somewhere in the contract. A review by outcome spots the missing promise.
+A rejected reservation should leave the booking untouched. Suppose the rejection clause changes from `self.new ≡ self.old` to `self.new.slot ≡ self.old.slot`. The slot is still protected by an explicit equality. The owner has disappeared from that outcome.
 
 ```text
-examples/booking.rt:4  reserve
-  result.2 ≡ 0 (line 7)
-    result.0       equality
-    result.1       unmentioned
-    result.2       selector
-  result.2 ≡ 1 (line 6)
-    result.0       equality
-    result.1       equality
-    result.2       selector
+[regression] examples/state.rt:11  Booking::reserve  result ≡ false
+  self.new.owner (preserved → unmentioned) · no explicit reference on this outcome
 ```
 
-[Compare the example](examples/booking.rt) with [the corrected contract](examples/booking_fixed.rt). The implementation stays the same. The rejection clause adds `result.1 ≡ owner`.
+The [before](examples/state_fixed.rt) and [after](examples/state.rt) files have the same implementation. This scanner reviews the written contract. It never executes the program, runs the prover or determines whether the implementation is correct.
 
-## Try it
+## Install and try it
 
-Use a current stable Rust toolchain with Cargo. The first build downloads the dependencies in Cargo.lock. No Rattle compiler is required.
+Use current stable Rust, Cargo and Git. The first build needs access to dependencies. No Rattle toolchain is required.
 
 ```sh
-git clone https://github.com/shbhmrzd/rattle-cover.git
-cd rattle-cover
-cargo run --locked -- analyze examples/booking.rt
-cargo run --locked -- analyze examples/booking_fixed.rt --fail-on-gap
-cargo run --locked -- analyze examples --json
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git --rev baf7b13210bfce569ee81d5cf05cafbb5bfe2634 rattle-cover
+rattle-cover --version
 ```
 
-To install the CLI locally, run `cargo install --locked --path .`. Then run `rattle-cover analyze [PATH] [--json] [--fail-on-gap]`. With no path, it scans the current directory. Directories are searched recursively for `.rt` files, skipping symlinks, `.git` and `target`. The analyzer reads source locally and never executes the scanned program.
+To reproduce the example from source, run the following commands.
 
-| Exit | Meaning |
+```sh
+git clone -b feature/v0.5-abstract-contracts https://github.com/shbhmrzd/rattle-cover.git
+cd rattle-cover
+cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
+cargo run --locked -- analyze examples --gaps-only
+```
+
+## Review a logical value
+
+In [the timer example](examples/logical.rt), a `Timer` stores minutes and seconds. Its `Model` presents a single elapsed time to callers. The `reset` contract promises zero on success. When the timer is disabled, the implementation leaves it untouched. Does the contract promise that too?
+
+```sh
+cargo run --locked -- analyze examples/logical.rt --gaps-only
+```
+
+```text
+examples/logical.rt:37  reset  result ≡ false  t.new unmentioned (Model only)
+```
+
+If preserving elapsed time is required, add `ensures unchanged { result ≡ false → t.new ≡ t.old }`. This still allows changes to the stored representation as long as the logical value stays the same.
+
+Run without `--gaps-only` to see the other two functions. The `blank` specification gives an equality on the returned timer. The `start` contract mentions the returned `impl Gauge` through its reading. The scanner does not inspect the hidden implementation.
+
+**v0.5 analyzed 40 of the 42 signatures targeted after v0.4.** Of those, 38 yielded a reference or omission. Two returned only unknowns. Two more signatures still require external types. See the [42-entry report](docs/abstract-coverage.md) and [reproduction steps](docs/validation.md).
+
+## Track generic fields across files
+
+In [this example](examples/modules/lib.rt), `Booking` is an alias for `Slot<Ticket>`. Both structs live in [types.rt](examples/modules/types.rt). On rejection the contract keeps the ticket ID and the slot version, but leaves the owner unspecified.
+
+```sh
+cargo run --locked -- analyze examples/modules --gaps-only
+```
+
+```text
+examples/modules/lib.rt:9  reserve  result ≡ false  b.new.item.owner unmentioned
+```
+
+Scan the project directory to resolve sibling modules. Git comparisons also recheck unchanged contracts when their types change. If a type parameter remains abstract, the report marks its path as a **whole value**. That check can find a missing reference to the value but cannot inspect its internal fields.
+
+On 86 upstream files, v0.4 analyzed 220 functions, including 75 of the 164 entries that v0.3 skipped. See the [per-signature breakdown](docs/coverage.md) and the [separate cross-file experiment](docs/validation.md#cross-file-check).
+
+## Review a change
+
+From a Rattle project with the base and head commits available locally, compare the branch with its merge base. An existing omission on an unchanged field will stay quiet.
+
+```sh
+base=$(git merge-base origin/main HEAD)
+rattle-cover diff --git "$base" HEAD --fail-on regression
+```
+
+| Goal | Command |
 | --- | --- |
-| 0 | Review completed. Findings are informational by default. |
-| 1 | With `--fail-on-gap`, at least one field was unmentioned on a reviewed outcome. |
-| 2 | Invalid invocation, unreadable input, detected parsing error, no files or no supported functions. |
+| Inspect a function and each explicit outcome | `rattle-cover analyze src/lib.rt` |
+| Locate missing fields across a project | `rattle-cover analyze . --gaps-only` |
+| Require zero unmentioned fields | `rattle-cover analyze src --fail-on-gap` |
+| Compare two files without Git | `rattle-cover diff before.rt after.rt` |
+| Compare two directory snapshots | `rattle-cover diff old/ new/ --json` |
+| Prepare a Markdown review | `rattle-cover diff --git HEAD^ HEAD --markdown` |
 
-JSON schema version 1 includes a summary and a list of files, functions, branches and field labels. Counts refer to field and branch pairs. Inspect unknowns and skipped functions separately. They do not trigger exit 1.
+[Set up GitHub Actions](docs/github-actions.md) to put the report in the job summary. The action defaults to reporting only. It needs read access to the checkout and does not post PR comments.
 
-## What the labels mean
+### Choose what fails CI
 
-| Label | Evidence in the written contract |
+| Diff policy | Fails on |
 | --- | --- |
-| `selector` | This field selects the outcome, such as `result.2 ≡ 0`. |
-| `equality` | A direct equality relates the field to an expression without `result`. |
+| `--fail-on never` (default) | Only input or analysis errors |
+| `--fail-on regression` | A new unmentioned field, a direct equality reduced to a mention, or explicit preservation lost to a different equality or a mention |
+| `--fail-on review` | All regressions plus uncertain changes such as a deleted outcome, removed function or an edited predicate with identical field labels |
+
+Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. A Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
+
+## How it works
+
+For each supported function, the scanner collects result fields and the final state of mutable arguments. It groups explicit postconditions by outcome and applies unconditional constraints to every group. When a `spec` contains multiple supported triples, the scanner keeps their postconditions separate. Reading `x.old` alone says nothing about `x.new`. The [Rattle reference](https://github.com/anthropics/rattle/blob/main/rattle/docs/REFERENCE.md) explains these values.
+
+| Label | What the scanner found |
+| --- | --- |
+| `selector` | The field selects an outcome, as in `result.ok ≡ true`. |
+| `preserved` | A mutable field or parent record is equated to its own old value. |
+| `equality` | A direct equality relates a field to an expression without other recognized outputs. |
 | `mentioned` | The field appears in a recognized clause, for example a bound. |
 | `unknown` | An opaque or unsupported expression may refer to the field. |
-| `unmentioned` | No explicit reference was found for this outcome. Review whether one is intended. |
+| `unmentioned` | No explicit reference was found on this outcome. Check whether the omission is intentional. |
 
-The strongest recognized label in the table wins, from top to bottom. An equality can be weak, a field may be intentionally unspecified, and an indirect condition may provide the intended guarantee. **This tool does no formal verification.** The examples are scanner fixtures and have not been compiled with Rattle.
+**A passing report is not a proof.** A field can be mentioned in a weak condition. An indirect predicate can express a valid guarantee that the scanner cannot read. Only written outcomes are compared. Keep compiler checks and human review in the workflow.
 
-## Scope of the first version
-
-- A small token scanner reads file-level free functions returning primitive integers, booleans or flat tuples of these types. It skips nested items, including methods and inline modules. Skipped counts cover only the top-level signatures the scanner encounters.
-- The scanner groups clauses with the same explicit guard of the form `result.N ≡ literal → ...`, with an integer or boolean literal. It also handles scalar `result`, named clauses, conjunctions and unconditional references. Without recognized guards it emits a single row for all returns.
-- A branch here is a written condition. The scanner cannot discover a missing branch, establish that guards are exhaustive, or infer paths from function bodies. An unsupported condition may leave fields unknown.
-- This is a subset of Rattle and AnTT syntax. Use spaced operators as shown above. The scanner does not resolve names, macros, types, aliases, models, mutable references, traits or external predicates. It may miss cases or produce false positives. Run the Rattle compiler separately.
+See [analysis scope and output formats](docs/analysis.md) and [repeatable checks with upstream examples](docs/validation.md). For background, see the community discussions on [verification coverage](https://github.com/anthropics/rattle/issues/355) and [missing state guarantees](https://github.com/anthropics/rattle/issues/369).
 
 ## Contributing
 
-Small examples with an expected report are especially useful. For a new rule, include a case that should trigger it and a near miss that should stay quiet. Run the same checks as CI before opening a pull request.
+For a new rule, include a small example that should trigger it and a similar case that should stay quiet. Run these checks before opening a pull request.
 
 ```sh
 cargo fmt --check
@@ -76,6 +120,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Next areas to explore include struct projections, changes through mutable references and comparing reports across revisions. See [the verification coverage discussion](https://github.com/anthropics/rattle/issues/355) and [the field report on omitted guarantees](https://github.com/anthropics/rattle/issues/369) for the motivation.
-
-Independent community project. Licensed under [Apache 2.0](LICENSE).
+Independent community project under [Apache 2.0](LICENSE). Anthropic publishes Rattle as a research preview.

@@ -1,0 +1,43 @@
+// Scanner fixture. A caller sees the elapsed seconds, including on rejection.
+use core::marker::Model;
+
+#[derive(Drop)]
+pub struct Timer {
+    minutes: u8,
+    seconds: u8,
+}
+
+impl Model for Timer {
+    ghost Value = { ℕ };
+    ghost Timer = { λ minutes seconds. minutes * 60 + seconds };
+}
+
+pub fn blank() -> Timer
+    spec { λ run. total (λ _. no_effects) (λ _. ⊤) run (λ _ result. result ≡ 0) }
+{
+    Timer { minutes: 0, seconds: 0 }
+}
+
+pub trait Gauge {
+    ghost reading: { Self → ℕ };
+}
+
+impl Gauge for Timer {
+    ghost reading = { λ elapsed. elapsed };
+}
+
+pub fn start() -> impl Gauge + Drop
+    ensures { result-Gauge.reading result ≡ 0 }
+{
+    blank()
+}
+
+pub fn reset(t: &mut Timer, enabled: bool) -> bool
+    ensures accepted { result ≡ true → t.new ≡ 0 }
+    ensures rejected { result ≡ false → enabled ≡ false }
+{
+    if enabled {
+        *t = blank();
+    }
+    enabled
+}
