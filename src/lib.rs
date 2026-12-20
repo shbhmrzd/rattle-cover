@@ -1,6 +1,10 @@
-//! Syntactic review of explicit Rattle result projections, not a proof checker.
+//! Syntactic review of return values and mutable state in Rattle contracts.
+mod evidence;
 mod lexer;
+mod shapes;
+use evidence::{inspect, projection, references};
 use serde::Serialize;
+use shapes::Records;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
@@ -30,6 +34,7 @@ pub enum Evidence {
     Unknown,
     Mentioned,
     Equality,
+    Preserved,
     Selector,
 }
 
@@ -40,6 +45,7 @@ impl Evidence {
             Self::Unknown => "unknown",
             Self::Mentioned => "mentioned",
             Self::Equality => "equality",
+            Self::Preserved => "preserved",
             Self::Selector => "selector",
         }
     }
@@ -86,51 +92,6 @@ fn find_top(w: Words, op: &str) -> Option<usize> {
     None
 }
 
-fn primitive(t: &str) -> bool {
-    matches!(
-        t,
-        "bool"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-    )
-}
-
-fn shape(w: Words) -> Option<Vec<String>> {
-    match w {
-        [t] if primitive(t) => Some(vec!["result".into()]),
-        ["(", parts @ .., ")"] if parts.contains(&",") => {
-            let parts = parts.strip_suffix(&[","]).unwrap_or(parts);
-            let mut fields = vec![];
-            for (i, part) in parts.split(|t| *t == ",").enumerate() {
-                if !matches!(part,[ty] if primitive(ty)) {
-                    return None;
-                }
-                fields.push(format!("result.{i}"));
-            }
-            Some(fields)
-        }
-        _ => None,
-    }
-}
-
-fn projection(w: Words) -> Option<String> {
-    match outer(w) {
-        ["result"] => Some("result".to_string()),
-        ["result", ".", field] => Some(format!("result.{field}")),
-        _ => None,
-    }
-}
-
 type Fields = BTreeMap<String, Evidence>;
 
 fn record(fields: &mut Fields, field: &str, value: Evidence) {
@@ -142,57 +103,6 @@ fn record(fields: &mut Fields, field: &str, value: Evidence) {
 fn uncertain(fields: &mut Fields) {
     for old in fields.values_mut() {
         *old = (*old).max(Evidence::Unknown);
-    }
-}
-
-// An unsupported predicate about a single projection must not hide gaps
-// on unrelated fields. A reference to the entire tuple may affect them all.
-fn references(fields: &mut Fields, term: Words, evidence: Evidence) {
-    for (i, word) in term.iter().enumerate() {
-        if *word != "result" {
-            continue;
-        }
-        let len = if term.get(i + 1) == Some(&".") { 3 } else { 1 };
-        let key = term.get(i..i + len).and_then(projection);
-        match key {
-            Some(k) if fields.contains_key(&k) => record(fields, &k, evidence),
-            _ => uncertain(fields),
-        }
-    }
-}
-
-fn inspect(fields: &mut Fields, expr: Words) {
-    let expr = outer(expr);
-    if expr.is_empty() {
-        uncertain(fields);
-        return;
-    }
-    if expr.contains(&"⊎") || expr.contains(&"→") {
-        references(fields, expr, Evidence::Unknown);
-        return;
-    }
-    let mut start = 0;
-    loop {
-        let rest = &expr[start..];
-        let end = find_top(rest, "×").unwrap_or(rest.len());
-        let term = outer(&rest[..end]);
-        references(fields, term, Evidence::Mentioned);
-        // Only count simple, direct equalities. A cited field may still be
-        // underconstrained, even when it occurs on one side of an equality.
-        if let Some(pos) = find_top(term, "≡") {
-            let (a, b) = (outer(&term[..pos]), outer(&term[pos + 1..]));
-            for (lhs, rhs) in [(a, b), (b, a)] {
-                if let Some(k) = projection(lhs) {
-                    if !rhs.is_empty() && !rhs.contains(&"result") && !rhs.contains(&"≡") {
-                        record(fields, &k, Evidence::Equality);
-                    }
-                }
-            }
-        }
-        if end == rest.len() {
-            break;
-        }
-        start += end + 1;
     }
 }
 
@@ -258,33 +168,61 @@ fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<B
     guards.into_values().collect()
 }
 
-fn parse_fn(tokens: &lexer::Tokens, start: usize, review: &mut Review) -> Result<usize, String> {
+fn parse_fn(
+    tokens: &lexer::Tokens,
+    start: usize,
+    review: &mut Review,
+    records: &Records,
+    owner: Option<&str>,
+) -> Result<usize, String> {
     let w = &tokens.words;
     let line = tokens.lines[start];
     let Some(&name) = w.get(start + 1) else {
         return Err(format!("line {line}: missing function name"));
     };
+    let name = owner.map_or_else(|| name.to_string(), |ty| format!("{ty}::{name}"));
     let skip = |why: &str| format!("{name} at line {line}: {why}");
     let mut i = start + 2;
+    // A lifetime binder does not change the field layout. Generic type
+    // parameters, bounds, and where clauses still require type resolution.
+    if w.get(i) == Some(&"<") {
+        let mut j = i + 1;
+        while w.get(j) == Some(&"'") && w.get(j + 1).is_some() {
+            j += 2;
+            if w.get(j) != Some(&",") {
+                break;
+            }
+            j += 1;
+        }
+        if w.get(j) == Some(&">") {
+            i = j + 1;
+        }
+    }
     if w.get(i) != Some(&"(") {
         review.skipped.push(skip("unsupported signature"));
         return Ok(i);
     }
-    i = next(w, i);
-    if w.get(i) != Some(&"->") {
-        review.skipped.push(skip("no explicit result"));
-        return Ok(i);
-    }
-    i += 1;
-    if i >= w.len() {
-        return Err(skip("missing result type"));
-    }
     let end = next(w, i);
-    let Some(keys) = shape(&w[i..end]) else {
-        review.skipped.push(skip("unsupported result type"));
-        return Ok(end);
-    };
+    let params = &w[i + 1..end - 1];
     i = end;
+    let ret = if w.get(i) == Some(&"->") {
+        i += 1;
+        if i >= w.len() {
+            return Err(skip("missing result type"));
+        }
+        let start = i;
+        i = next(w, i);
+        &w[start..i]
+    } else {
+        &[]
+    };
+    let keys = match records.outputs(params, ret, owner) {
+        Ok(keys) => keys,
+        Err(reason) => {
+            review.skipped.push(skip(reason));
+            return Ok(i);
+        }
+    };
     let mut clauses = vec![];
     while matches!(w.get(i), Some(&"ensures" | &"requires")) {
         let kind = w[i];
@@ -313,26 +251,39 @@ fn parse_fn(tokens: &lexer::Tokens, start: usize, review: &mut Review) -> Result
         return Ok(i);
     }
     review.functions.push(Function {
-        name: name.into(),
+        name,
         line,
         branches: evaluate(keys, &clauses, line),
     });
     Ok(next(w, i))
 }
 
-/// Review free functions at file scope. Nested items are intentionally skipped.
+/// Review top-level functions and simple inherent impls of local records.
 pub fn analyze(source: &str) -> Result<Review, String> {
     let tokens = lexer::lex(source)?;
+    let w = &tokens.words;
+    let records = Records::collect(w);
     let mut review = Review {
         functions: vec![],
         skipped: vec![],
     };
     let mut i = 0;
-    while i < tokens.words.len() {
-        if tokens.words[i] == "fn" {
-            i = parse_fn(&tokens, i, &mut review)?;
-        } else {
-            i = next(&tokens.words, i);
+    while i < w.len() {
+        match &w[i..] {
+            ["impl", owner, "{", ..] if records.local(owner) => {
+                let end = next(w, i + 2);
+                let mut j = i + 3;
+                while j < end - 1 {
+                    if w[j] == "fn" {
+                        j = parse_fn(&tokens, j, &mut review, &records, Some(owner))?;
+                    } else {
+                        j = next(w, j);
+                    }
+                }
+                i = end;
+            }
+            ["fn", ..] => i = parse_fn(&tokens, i, &mut review, &records, None)?,
+            _ => i = next(w, i),
         }
     }
     Ok(review)

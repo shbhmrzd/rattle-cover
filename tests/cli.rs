@@ -11,9 +11,9 @@ fn report_is_json_and_informational_by_default() {
     let out = run(&["analyze", "examples", "--json"]);
     assert!(out.status.success());
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(r["schema_version"], 1);
-    assert_eq!(r["summary"]["gaps"], 1);
-    assert_eq!(r["summary"]["functions"], 2);
+    assert_eq!(r["schema_version"], 2);
+    assert_eq!(r["summary"]["gaps"], 2);
+    assert_eq!(r["summary"]["functions"], 4);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -39,4 +39,20 @@ fn errors_are_distinct_from_gaps() {
     for input in ["--bogus", "missing.rt", "Cargo.toml"] {
         assert_eq!(run(&["analyze", input]).status.code(), Some(2));
     }
+}
+
+#[test]
+fn state_gaps_and_preservation_in_json() {
+    let failed = run(&["analyze", "examples/state.rt", "--json", "--fail-on-gap"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let fields = &r["files"][0]["functions"][0]["branches"][0]["fields"];
+    assert_eq!(fields["self.new.slot"], "preserved");
+    assert_eq!(fields["self.new.owner"], "unmentioned");
+    assert_eq!(r["summary"]["gaps"], 1);
+    assert!(
+        run(&["analyze", "examples/state_fixed.rt", "--fail-on-gap"])
+            .status
+            .success()
+    );
 }

@@ -1,0 +1,20 @@
+// Rejecting a request should keep both the previous owner and the slot.
+pub struct Booking {
+    pub slot: u64,
+    pub owner: u64,
+}
+
+impl Booking {
+    #[total]
+    pub fn reserve(&mut self, id: u64) -> bool
+        ensures accepted { result ≡ true → (self.new.slot ≡ self.old.slot) × (self.new.owner ≡ id) }
+        ensures rejected { result ≡ false → self.new.slot ≡ self.old.slot }
+    {
+        if self.owner == 0 {
+            self.owner = id;
+            true
+        } else {
+            false
+        }
+    }
+}

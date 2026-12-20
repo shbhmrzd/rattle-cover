@@ -8,7 +8,7 @@ use std::{
 
 const HELP: &str = "rattle-cover analyze [PATH] [--json] [--fail-on-gap]
 
-Review explicit result fields in top-level .rt function contracts.
+Review return values and mutable state in .rt contracts.
 PATH defaults to the current directory. No compiler or network required.
 Exit 1 with --fail-on-gap for unmentioned fields. Exit 2 for errors or no
 supported functions. Unknowns are reported separately. This is not a proof.";
@@ -132,7 +132,7 @@ fn run() -> Result<u8, String> {
         files.push(FileReport { path, review });
     }
     let report = Report {
-        schema_version: 1,
+        schema_version: 2,
         summary,
         files,
     };

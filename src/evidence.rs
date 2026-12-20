@@ -1,0 +1,109 @@
+//! Track post-state paths. A read of the corresponding old state is input only.
+use super::{find_top, outer, record, uncertain, Evidence, Fields, Words};
+
+pub(super) fn projection(w: Words) -> Option<String> {
+    let w = outer(w);
+    if w.is_empty() || w.len().is_multiple_of(2) || !w.iter().skip(1).step_by(2).all(|t| *t == ".")
+    {
+        return None;
+    }
+    Some(w.join(""))
+}
+
+fn in_tree(key: &str, path: &str) -> bool {
+    key == path
+        || key
+            .strip_prefix(path)
+            .is_some_and(|tail| tail.starts_with('.'))
+}
+
+fn mark_tree(fields: &mut Fields, path: &str, value: Evidence) {
+    for (key, old) in fields.iter_mut() {
+        if in_tree(key, path) {
+            *old = (*old).max(value);
+        }
+    }
+}
+
+// Return whether a post-state value was read. Unknown evidence is restricted
+// to that subtree so one opaque helper cannot obscure an unrelated omission.
+pub(super) fn references(fields: &mut Fields, term: Words, evidence: Evidence) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while i < term.len() {
+        let name = term[i];
+        let start = i;
+        i += 1;
+        while term.get(i) == Some(&".") && i + 1 < term.len() {
+            i += 2;
+        }
+        if name != "result" && !fields.keys().any(|k| k.split('.').next() == Some(name)) {
+            continue;
+        }
+        let path = term[start..i].join("");
+        if name != "result" && i != start + 1 && term[start + 2] != "new" {
+            continue;
+        }
+        found = true;
+        if fields.contains_key(&path) {
+            record(fields, &path, evidence);
+        } else if fields.keys().any(|k| in_tree(k, &path)) {
+            mark_tree(fields, &path, Evidence::Unknown);
+        } else {
+            mark_tree(fields, name, Evidence::Unknown);
+        }
+    }
+    found
+}
+
+fn preserved(new: &str, old: &str) -> bool {
+    let mut a = new.split('.');
+    let mut b = old.split('.');
+    let root = a.next();
+    root != Some("result")
+        && root == b.next()
+        && a.next() == Some("new")
+        && b.next() == Some("old")
+        && a.eq(b)
+}
+
+fn equality(fields: &mut Fields, lhs: Words, rhs: Words) {
+    let Some(k) = projection(lhs) else {
+        return;
+    };
+    if projection(rhs).is_some_and(|old| preserved(&k, &old)) {
+        mark_tree(fields, &k, Evidence::Preserved);
+    } else if !rhs.is_empty()
+        && !rhs.contains(&"≡")
+        && !references(fields, rhs, Evidence::Mentioned)
+    {
+        record(fields, &k, Evidence::Equality);
+    }
+}
+
+pub(super) fn inspect(fields: &mut Fields, expr: Words) {
+    let expr = outer(expr);
+    if expr.is_empty() {
+        uncertain(fields);
+        return;
+    }
+    if expr.contains(&"⊎") || expr.contains(&"→") {
+        references(fields, expr, Evidence::Unknown);
+        return;
+    }
+    let mut rest = expr;
+    loop {
+        let end = find_top(rest, "×").unwrap_or(rest.len());
+        let term = outer(&rest[..end]);
+        references(fields, term, Evidence::Mentioned);
+        if let Some(pos) = find_top(term, "≡") {
+            let (a, b) = (outer(&term[..pos]), outer(&term[pos + 1..]));
+            equality(fields, a, b);
+            equality(fields, b, a);
+        }
+        if end == rest.len() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+}
