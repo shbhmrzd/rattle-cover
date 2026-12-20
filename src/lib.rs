@@ -4,16 +4,42 @@ mod evidence;
 mod lexer;
 mod modules;
 mod shapes;
+mod spec;
 use evidence::{inspect, projection, references};
 use modules::Index;
 use serde::Serialize;
 use shapes::{binder, type_end, Owner};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Review {
     pub functions: Vec<Function>,
     pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AbstractKind {
+    Model,
+    Owns,
+    ImplTrait,
+    DynTrait,
+    Library,
+    IoLog,
+}
+
+impl AbstractKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Owns => "Owns",
+            Self::ImplTrait => "impl Trait",
+            Self::DynTrait => "dyn Trait",
+            Self::Library => "library value",
+            Self::IoLog => "IO log",
+        }
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -24,6 +50,15 @@ pub struct Function {
     /// These projections track only the value, not a concrete internal layout.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub whole_values: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub abstract_outputs: BTreeMap<String, AbstractKind>,
+    /// Named members of the returned implementation are distinct from its value.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub trait_members: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<String>,
+    #[serde(skip)]
+    definitions: BTreeMap<String, Arc<str>>,
     // Keep normalized clause text only for in-process comparison. Reports
     // should not embed arbitrary source literals or whole specifications.
     #[serde(skip)]
@@ -116,9 +151,10 @@ fn uncertain(fields: &mut Fields) {
     }
 }
 
-fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<Branch> {
+fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Branch> {
     let mut base: Fields = keys
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|k| (k, Evidence::Unmentioned))
         .collect();
     let mut guards: BTreeMap<String, Branch> = BTreeMap::new();
@@ -178,8 +214,7 @@ fn evaluate(keys: Vec<String>, clauses: &[(usize, Words)], line: usize) -> Vec<B
     guards.into_values().collect()
 }
 
-// Skip only header syntax outside the explicit postconditions. A custom
-// spec, raw memory or IO contract still requires a different analysis.
+// Skip bounds, including braced level expressions, without reading a body.
 fn qualifiers(w: Words, mut i: usize) -> usize {
     if !matches!(w.get(i), Some(&"where" | &"logic")) {
         return i;
@@ -237,10 +272,15 @@ fn parse_fn<'a>(
     } else {
         &[]
     };
-    let outputs = match records.outputs(file, params, ret, owner, generics) {
+    let mut outputs = match records.outputs(file, params, ret, owner, generics) {
         Ok(keys) => keys,
         Err(reason) => {
-            review.skipped.push(skip(reason));
+            let imported = records.unresolved_import(file, ret);
+            let message = match imported {
+                Some(path) => format!("unresolved imported result type {path}"),
+                None => reason.to_owned(),
+            };
+            review.skipped.push(skip(&message));
             return Ok(i);
         }
     };
@@ -248,16 +288,33 @@ fn parse_fn<'a>(
     let signature = w[start..i].join(" ");
     let mut contract = Vec::new();
     let mut clauses = vec![];
+    let mut triples = Vec::new();
+    let mut io = false;
     while matches!(
         w.get(i),
-        Some(&"ensures" | &"requires" | &"ghost" | &"total_if" | &"panics_only_if" | &"canceled")
+        Some(
+            &"spec"
+                | &"always"
+                | &"ensures"
+                | &"requires"
+                | &"ghost"
+                | &"total_if"
+                | &"panics_only_if"
+                | &"canceled"
+        )
     ) {
         let clause_start = i;
         let kind = w[i];
         let at = tokens.lines[i];
         i += 1;
-        if w.get(i) == Some(&"*") || w.get(i) == Some(&"io") {
-            review.skipped.push(skip("memory or IO contract"));
+        if w.get(i) == Some(&"*") {
+            review.skipped.push(skip("raw memory contract"));
+            return Ok(i);
+        }
+        let is_io = w.get(i) == Some(&"io");
+        io |= is_io;
+        if (kind == "always" && !is_io) || (kind == "spec" && w.get(i) != Some(&"{")) {
+            review.skipped.push(skip("unsupported contract form"));
             return Ok(i);
         }
         if kind == "ghost" && w.get(i + 1) == Some(&":") {
@@ -270,8 +327,15 @@ fn parse_fn<'a>(
         }
         let end = next(w, i);
         contract.push(w[clause_start..end].join(" "));
+        let body = &w[i + 1..end - 1];
         if kind == "ensures" {
-            clauses.push((at, &w[i + 1..end - 1]));
+            clauses.push((at, body));
+        } else if kind == "spec" {
+            let Some(parsed) = spec::parse(body, params).filter(|_| triples.is_empty()) else {
+                review.skipped.push(skip("unrecognized spec contract"));
+                return Ok(end);
+            };
+            triples.extend(parsed.into_iter().map(|t| (at, t)));
         }
         i = end;
     }
@@ -281,14 +345,40 @@ fn parse_fn<'a>(
             .push(skip("unsupported signature or contract"));
         return Ok(i);
     }
+    if io
+        && (params.contains(&"io")
+            || outputs
+                .abstract_leaf("io.new", AbstractKind::IoLog)
+                .is_none())
+    {
+        review.skipped.push(skip("ambiguous or unsupported IO log"));
+        return Ok(i);
+    }
+    if outputs.keys.is_empty() {
+        review
+            .skipped
+            .push(skip("no supported result or mutable parameter"));
+        return Ok(i);
+    }
+    let Ok((branches, trait_members)) = spec::outcomes(&outputs.keys, &clauses, &triples, line)
+    else {
+        review
+            .skipped
+            .push(skip("spec does not delegate to written ensures"));
+        return Ok(i);
+    };
     contract.sort();
     contract.push(signature);
     review.functions.push(Function {
         contract,
         name,
         line,
-        branches: evaluate(outputs.keys, &clauses, line),
+        branches,
+        trait_members,
+        specs: triples.iter().map(|(_, t)| t.kind.to_string()).collect(),
         whole_values: outputs.whole,
+        abstract_outputs: outputs.abstract_outputs,
+        definitions: outputs.definitions,
     });
     Ok(next(w, i))
 }

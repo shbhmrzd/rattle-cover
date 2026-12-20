@@ -9,13 +9,19 @@ import tempfile
 from pathlib import Path
 
 # Files are read at the initial release, never executed. The edits below
-# are deliberate omissions in temporary copies of four real postconditions.
+# are deliberate omissions in temporary copies of real postconditions.
 CASES = [
     ("programs/assuming/numbers/src/lib.rt", "second", "result ≡ b", "result"),
     ("programs/by_hand/borrows/src/lib.rt", "clear", "target.new ≡ 0", "target.new"),
     ("programs/families/store/src/lib.rt", "replace", "result ≡ new", "result"),
     ("prover/clones/claims/src/lib.rt", "keeps_key",
      "result.memo.key ≡ cache.now.memo.key", "result.memo.key"),
+]
+ABSTRACT_CASES = [
+    ("prover/given/packed/src/lib.rt", "twelve", "result ≡ 12", "result"),
+    ("programs/impl_trait/cards/src/lib.rt", "worth", "result-Score.value result ≡ rank", "result"),
+    ("programs/by_hand/clauses/src/lib.rt", "quiet", "result ≡ n", "result"),
+    ("programs/by_hand/clauses/src/lib.rt", "greet", "length io.new ≡ 1", "io.new"),
 ]
 
 
@@ -82,6 +88,80 @@ def compare(baseline, current, root, output):
         output.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
 
 
+def compare_abstract(v03, v04, current, root, output):
+    """Freeze cohort membership before looking at the new scanner's results."""
+    _, original = signature_sets(v03, root)
+    old, skipped = signature_sets(v04, root)
+    new, remaining = signature_sets(current, root)
+    cohort = {k for k in original.keys() & skipped.keys()
+              if skipped[k] != "no supported result or mutable parameter"}
+    if len(original) != 164 or len(cohort) != 42:
+        raise SystemExit("Expected 164 v0.3 skips and 42 v0.4 targets. Check revisions and inputs.")
+    lost = old.keys() - new.keys()
+    missing = cohort - new.keys() - remaining.keys()
+    if lost or missing:
+        raise SystemExit(f"Lost functions: {sorted(lost)}. Missing targets: {sorted(missing)}")
+    changed = [k for k in old if old[k]["branches"] != new[k]["branches"]]
+    if changed:
+        raise SystemExit(f"Previous field labels changed. Inspect: {sorted(changed)}")
+
+    rows, counts, labels = [], Counter(), Counter()
+    for path, line, name in sorted(cohort):
+        key = path, line, name
+        if key in remaining:
+            scope, finding, detail = "Unresolved", "Skipped", remaining[key]
+        else:
+            fn = new[key]
+            kinds = set(fn.get("abstract_outputs", {}).values())
+            kinds.update(fn.get("specs", []))
+            scope = ", ".join(sorted(kinds)) or "Concrete"
+            statuses = set()
+            details = []
+            for branch in fn["branches"]:
+                prefix = "" if len(fn["branches"]) == 1 else branch["condition"] + " "
+                for field, value in branch["fields"].items():
+                    statuses.add(value)
+                    details.append(f"{prefix}`{field}` {value}")
+            for member in fn.get("trait_members", []):
+                details.append(f"member `{member}`")
+            detail = ", ".join(details)
+            if statuses == {"unknown"}:
+                finding = "Unknown only"
+            elif statuses == {"unmentioned"}:
+                finding = "Omissions only"
+            elif "unmentioned" in statuses:
+                finding = "Mixed"
+            else:
+                finding = "Reference found"
+        counts[scope] += 1
+        labels[finding] += 1
+        link = f"https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/{path}#L{line}"
+        rows.append(f"| [{path.removesuffix('/src/lib.rt')} L{line}]({link}) | `{name}` | {scope} | {finding} | {detail} |")
+    parsed = len(cohort) - labels["Skipped"]
+    definite = parsed - labels["Unknown only"]
+    extra = len(new.keys() - old.keys() - cohort)
+    print(f"{parsed}/{len(cohort)} targets analyzed, {definite} with a non-unknown label. "
+          f"Retained all {len(old)}. {extra} additional functions outside the targets.")
+    print(dict(counts), dict(labels))
+    if output:
+        header = [
+            "# Rechecking the 42 remaining signatures", "",
+            f"v0.5 analyzed **{parsed} of {len(cohort)}**. **{definite}** yielded a reference or omission. "
+            f"{labels['Unknown only']} yielded only unknowns and {labels['Skipped']} were skipped.", "",
+            f"All {len(old)} previously supported functions retained their field labels. "
+            f"The {extra} additional functions outside the cohort are excluded from this table.", "",
+            "The cohort comes from the [original 164](coverage.md) and v0.4 skip reasons. "
+            "Each entry matches the upstream file, declaration line and qualified name. "
+            "See [validation](validation.md) for reproduction steps.", "",
+            "An omission means no explicit reference was found. Whole-value checks leave storage and callable behavior "
+            "outside the analysis. A trait member can be named independently of the returned value. "
+            "Mixed means both a reference and an omission occurred in the same function.", "",
+            "| Upstream source | Function | Scope | Finding | Evidence |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        output.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
+
+
 def check_modules(report, tests, base, temp):
     """Keep the source bytes fixed and change only module visibility."""
     linked, isolated = temp / "linked", temp / "isolated"
@@ -120,11 +200,17 @@ def run():
     parser.add_argument("--bin", default="target/release/rattle-cover")
     parser.add_argument("--baseline", help="v0.3 executable for a matched comparison")
     parser.add_argument("--report", type=Path, help="Write the matched comparison as Markdown")
+    parser.add_argument("--v04", help="v0.4 executable for the matched 42-signature comparison")
+    parser.add_argument("--abstract-report", type=Path, help="Write the 42-signature comparison")
     parser.add_argument("--with-modules", action="store_true",
                         help="Also check sibling modules against isolated files at the pinned revision")
     args = parser.parse_args()
-    if args.report and not args.baseline:
-        parser.error("--report needs --baseline")
+    if (args.report or args.v04) and not args.baseline:
+        parser.error("--report and --v04 need --baseline")
+    if args.abstract_report and not args.v04:
+        parser.error("--abstract-report needs --baseline and --v04")
+    if args.report and not args.v04:
+        parser.error("--report reproduces the historical table and needs --v04")
 
     def report(*command, expected=0):
         proc = subprocess.run([args.bin, *command, "--json"], stdout=subprocess.PIPE, text=True)
@@ -146,15 +232,22 @@ def run():
         print(len(scan["files"]), "files", scan["summary"])
         if args.baseline:
             old = json.loads(subprocess.check_output([args.baseline, "analyze", base, "--json"]))
-            compare(old, scan, base, args.report)
+            if args.v04:
+                v04 = json.loads(subprocess.check_output([args.v04, "analyze", base, "--json"]))
+                compare(old, v04, base, args.report)
+                compare_abstract(old, v04, scan, base, args.abstract_report)
+            else:
+                compare(old, scan, base, None)
         if args.with_modules:
             check_modules(report, args.tests, base, Path(temp))
         if report("diff", base, changed)["findings"]:
             raise SystemExit("identical snapshots produced findings")
-        for path, name, clause, _ in CASES:
+        cases = CASES + ABSTRACT_CASES
+        for path, name, clause, _ in cases:
             file = changed / path
             src = file.read_text(encoding="utf-8")
-            needle = "ensures { " + clause + " }"
+            kind = "ensures io" if name == "greet" else "ensures"
+            needle = kind + " { " + clause + " }"
             start = src.index("fn " + name)
             end = src.index("\n{", start)
             header = src[start:end]
@@ -164,10 +257,10 @@ def run():
         diff = report("diff", base, changed, "--fail-on", "regression", expected=1)
         actual = sorted((Path(row["path"]), row["function"], row["field"], row["level"])
                         for row in diff["findings"])
-        expected = sorted((Path(p), f, k, "regression") for p, f, _, k in CASES)
+        expected = sorted((Path(p), f, k, "regression") for p, f, _, k in cases)
         if actual != expected:
             raise SystemExit(f"Expected {expected}, saw {actual}")
-        print("Matched all four deliberate omissions. Identical snapshots had no findings.")
+        print(f"Matched all {len(cases)} deliberate omissions. Identical snapshots had no findings.")
 
 
 if __name__ == "__main__":

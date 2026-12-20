@@ -1,0 +1,54 @@
+# Rechecking the 42 remaining signatures
+
+v0.5 analyzed **40 of 42**. **38** yielded a reference or omission. 2 yielded only unknowns and 2 were skipped.
+
+All 220 previously supported functions retained their field labels. The 16 additional functions outside the cohort are excluded from this table.
+
+The cohort comes from the [original 164](coverage.md) and v0.4 skip reasons. Each entry matches the upstream file, declaration line and qualified name. See [validation](validation.md) for reproduction steps.
+
+An omission means no explicit reference was found. Whole-value checks leave storage and callable behavior outside the analysis. A trait member can be named independently of the returned value. Mixed means both a reference and an omission occurred in the same function.
+
+| Upstream source | Function | Scope | Finding | Evidence |
+| --- | --- | --- | --- | --- |
+| [programs/by_hand/clauses L53](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt#L53) | `greet` | io_log | Mixed | `io.new` mentioned, `result` unmentioned |
+| [programs/by_hand/clauses L66](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt#L66) | `quiet` | limited_to | Reference found | `result` equality |
+| [programs/destructors/layers/mid L10](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/destructors/layers/mid/src/lib.rt#L10) | `ticket` | Unresolved | Skipped | unresolved imported result type low::Ticket |
+| [programs/destructors/layers/mid L18](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/destructors/layers/mid/src/lib.rt#L18) | `later` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/cards L40](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/cards/src/lib.rt#L40) | `always` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/cards L45](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/cards/src/lib.rt#L45) | `worth` | impl_trait | Reference found | `result` mentioned, member `result-Score.value` |
+| [programs/impl_trait/cards L77](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/cards/src/lib.rt#L77) | `any_suit` | impl_trait | Omissions only | `result` unmentioned, member `result-Suit.size` |
+| [programs/impl_trait/pipes L23](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L23) | `down` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L31](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L31) | `halves` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L35](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L35) | `above` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L39](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L39) | `xor` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L43](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L43) | `compose` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L48](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L48) | `curried` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L54](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L54) | `counter` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L62](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L62) | `shared` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L67](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L67) | `two` | impl_trait | Omissions only | `result.0` unmentioned, `result.1` unmentioned |
+| [programs/impl_trait/pipes L72](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L72) | `checked` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L81](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L81) | `later` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/impl_trait/pipes L85](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/impl_trait/pipes/src/lib.rt#L85) | `block` | impl_trait | Omissions only | `result` unmentioned |
+| [programs/keyed/channel L83](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/keyed/channel/src/lib.rt#L83) | `bounded` | model | Reference found | `result.0` equality, `result.1` equality |
+| [programs/levels/hidden L36](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/levels/hidden/src/lib.rt#L36) | `worth` | impl_trait | Reference found | `result` mentioned, member `result-Score.value` |
+| [programs/levels/leveled L62](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/levels/leveled/src/lib.rt#L62) | `pass` | owns | Reference found | `result` mentioned |
+| [programs/levels/leveled L116](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/levels/leveled/src/lib.rt#L116) | `pass_held` | model | Omissions only | `result.counted` unmentioned |
+| [programs/owner/pointer L58](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/owner/pointer/src/lib.rt#L58) | `hide` | owns | Omissions only | `result` unmentioned |
+| [programs/owner/pointer L63](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/owner/pointer/src/lib.rt#L63) | `lend` | library | Omissions only | `result` unmentioned |
+| [programs/separate/a L44](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/separate/a/src/lib.rt#L44) | `Tally::new` | model | Reference found | `result` equality |
+| [programs/shapes/shape L35](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/shapes/shape/src/lib.rt#L35) | `last_piece` | dyn_trait | Mixed | `result` mentioned, `shape.new` unmentioned |
+| [prover/clause_names L21](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L21) | `Point::by_triple` | partial | Unknown only | `result.x` unknown |
+| [prover/clause_names L30](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L30) | `Point::by_rule` | total_if | Unknown only | `result.x` unknown |
+| [prover/clause_names L48](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L48) | `ready` | impl_trait | Omissions only | `result` unmentioned |
+| [prover/clones/defaults L126](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clones/defaults/src/lib.rt#L126) | `empty` | model | Reference found | `result` equality |
+| [prover/derives/partial_tree L22](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/derives/partial_tree/src/lib.rt#L22) | `show` | library | Omissions only | `out.new` unmentioned, `result` unmentioned |
+| [prover/derives/partial_tree L27](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/derives/partial_tree/src/lib.rt#L27) | `show_tree` | library | Omissions only | `out.new` unmentioned, `result` unmentioned |
+| [prover/facts/parity L20](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/facts/parity/src/lib.rt#L20) | `Parity::new` | model | Omissions only | `result` unmentioned |
+| [prover/given/packed L72](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/given/packed/src/lib.rt#L72) | `pair` | model | Reference found | `result.half` equality, `result.whole` equality |
+| [prover/given/packed L87](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/given/packed/src/lib.rt#L87) | `same` | model | Omissions only | `result` unmentioned |
+| [prover/given/packed L117](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/given/packed/src/lib.rt#L117) | `twelve` | model | Reference found | `result` equality |
+| [prover/imported_variants L21](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/imported_variants/src/lib.rt#L21) | `of_another_crate` | Unresolved | Skipped | unresolved imported result type spec_names::Shape |
+| [prover/kept/owner L48](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/kept/owner/src/lib.rt#L48) | `hold` | owns | Omissions only | `result.owner` unmentioned |
+| [prover/kept/owner L52](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/kept/owner/src/lib.rt#L52) | `bytes` | owns | Omissions only | `result` unmentioned |
+| [prover/kept/owner L57](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/kept/owner/src/lib.rt#L57) | `pass_on` | owns | Omissions only | `result` unmentioned |
+| [prover/limited_code L12](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/limited_code/src/lib.rt#L12) | `later` | impl_trait | Omissions only | `result` unmentioned |

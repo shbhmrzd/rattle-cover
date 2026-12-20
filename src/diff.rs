@@ -174,7 +174,17 @@ impl Diff {
                 }
             }
             if let (Some(a), Some(b)) = (a, b) {
-                if self.findings.len() == start && a.whole_values != b.whole_values {
+                if self.findings.len() == start && a.definitions != b.definitions {
+                    self.add(row(Level::Review, "logical output model changed"));
+                } else if self.findings.len() == start && a.trait_members != b.trait_members {
+                    self.add(row(
+                        Level::Review,
+                        "returned trait member references changed",
+                    ));
+                } else if self.findings.len() == start
+                    && (a.whole_values != b.whole_values
+                        || a.abstract_outputs != b.abstract_outputs)
+                {
                     self.add(row(Level::Review, "whole-value analysis scope changed"));
                 } else if self.findings.len() == start && a.contract != b.contract {
                     self.add(row(

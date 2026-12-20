@@ -2,9 +2,10 @@
 //! were supplied. This matters when two modules use the same short name.
 use super::{
     modules::{Body, Index},
-    next, Words,
+    next, AbstractKind, Words,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) fn angle_end(w: Words, start: usize) -> Option<usize> {
     let mut i = start;
@@ -60,7 +61,16 @@ fn unborrow<'a>(w: Words<'a>) -> Words<'a> {
     }
 }
 
-pub(crate) fn type_end(w: Words, mut i: usize) -> Option<usize> {
+pub(crate) fn type_end(w: Words, i: usize) -> Option<usize> {
+    type_end_at(w, i, 0)
+}
+
+// Parse paths and the bounds of an opaque type without consuming the next
+// clause. A callable's arrow belongs to the bound, not to the outer function.
+fn type_end_at(w: Words, mut i: usize, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
     while w.get(i) == Some(&"&") {
         i += 1;
         if w.get(i) == Some(&"'") {
@@ -70,7 +80,42 @@ pub(crate) fn type_end(w: Words, mut i: usize) -> Option<usize> {
             i += 1;
         }
     }
-    w.get(i)?;
+    if matches!(w.get(i), Some(&"impl" | &"dyn")) {
+        i += 1;
+        loop {
+            if w.get(i) == Some(&"'") {
+                w.get(i + 1)?;
+                i += 2;
+            } else {
+                let name = w.get(i)?;
+                if !name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    || matches!(
+                        *name,
+                        "where" | "ensures" | "requires" | "spec" | "impl" | "dyn"
+                    )
+                {
+                    return None;
+                }
+                i = type_end_at(w, i, depth + 1)?;
+                if w.get(i) == Some(&"(") {
+                    i = next(w, i);
+                    if w.get(i) == Some(&"->") {
+                        i = type_end_at(w, i + 1, depth + 1)?;
+                    }
+                }
+            }
+            if w.get(i) != Some(&"+") {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    if matches!(
+        *w.get(i)?,
+        "{" | ";" | "where" | "ensures" | "requires" | "spec"
+    ) {
+        return None;
+    }
     i = next(w, i);
     loop {
         if w.get(i) == Some(&"<") {
@@ -118,6 +163,8 @@ pub(crate) fn type_params<'a>(binder: Words<'a>) -> impl Iterator<Item = &'a str
 pub(crate) struct Outputs {
     pub keys: Vec<String>,
     pub whole: BTreeSet<String>,
+    pub abstract_outputs: BTreeMap<String, AbstractKind>,
+    pub definitions: BTreeMap<String, Arc<str>>,
     visits: usize,
 }
 
@@ -131,6 +178,11 @@ struct Context<'a, 's> {
 }
 
 impl Outputs {
+    pub fn abstract_leaf(&mut self, prefix: &str, kind: AbstractKind) -> Option<()> {
+        self.abstract_outputs.insert(prefix.into(), kind);
+        self.leaf(prefix, true)
+    }
+
     fn leaf(&mut self, prefix: &str, whole: bool) -> Option<()> {
         if self.keys.len() >= 4096 {
             return None;
@@ -181,6 +233,16 @@ impl Outputs {
                 }
                 return self.expand(index, ctx, inner, &format!("{prefix}.now"), depth + 1);
             }
+            [kind @ ("impl" | "dyn"), ..] if type_end(ty, 0) == Some(ty.len()) => {
+                return self.abstract_leaf(
+                    prefix,
+                    if *kind == "impl" {
+                        AbstractKind::ImplTrait
+                    } else {
+                        AbstractKind::DynTrait
+                    },
+                );
+            }
             ["Self"] => return self.expand(index, ctx, ctx.self_ty?, prefix, depth + 1),
             [n] if primitive(n) => return self.leaf(prefix, false),
             [n] if ctx.free.contains(n) => return self.leaf(prefix, true),
@@ -203,8 +265,11 @@ impl Outputs {
         if names.len() > 1 && (ctx.free.contains(names[0]) || ctx.args.contains_key(names[0])) {
             return self.leaf(prefix, true);
         }
-        let (file, decl, name) = index.lookup(ctx.file, &names)?;
         let actual = parts(args).collect::<Vec<_>>();
+        if index.standard_wrapper(ctx.file, &names, actual.len()) {
+            return self.abstract_leaf(prefix, AbstractKind::Library);
+        }
+        let (file, decl, name) = index.lookup(ctx.file, &names)?;
         let Some(decl) = decl else {
             return match (name, actual.len()) {
                 ("PhantomData", 1) => Some(()),
@@ -218,6 +283,11 @@ impl Outputs {
         if formals.len() != actual.len() {
             return None;
         }
+        if let Some(model) = index.model(&file, name) {
+            self.definitions
+                .insert(prefix.into(), model.definition.clone());
+            return self.abstract_leaf(prefix, model.kind);
+        }
         let mut child = Context {
             file: &file,
             self_ty: None,
@@ -230,7 +300,7 @@ impl Outputs {
             }
         }
         match &decl.body {
-            Body::Enum => self.leaf(prefix, true),
+            Body::Enum(_) => self.leaf(prefix, true),
             Body::Alias(target) => self.expand(index, &child, target, prefix, depth + 1),
             Body::Tuple(fields) => {
                 for (i, ty) in fields.iter().enumerate() {
@@ -303,9 +373,6 @@ impl<'a> Index<'a> {
                 ty
             };
             output(ty, &format!("{name}.new")).ok_or("unsupported mutable type or model")?;
-        }
-        if out.keys.is_empty() {
-            return Err("no supported result or mutable parameter");
         }
         Ok(out)
     }

@@ -1,19 +1,20 @@
 //! Index declarations by their source module. No global fallback by short name.
 use crate::{
-    find_top, next,
+    find_top, next, qualifiers,
     shapes::{angle_end, binder, parts, type_end},
-    Words,
+    AbstractKind, Words,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) enum Body<'a> {
     Record(Vec<(&'a str, Words<'a>)>),
     Tuple(Vec<Words<'a>>),
     Alias(Words<'a>),
-    Enum,
+    Enum(Words<'a>),
     Unsupported,
 }
 
@@ -28,15 +29,112 @@ struct Module<'a> {
     imports: BTreeMap<&'a str, Vec<&'a str>>,
     ambiguous: BTreeSet<&'a str>,
     children: BTreeMap<&'a str, String>,
-    models: Vec<Words<'a>>,
+    models: Vec<Implementation<'a>>,
     wildcard: bool,
+}
+
+impl Module<'_> {
+    fn expand_import<'a>(&'a self, names: &[&'a str]) -> Option<Vec<&'a str>> {
+        let (first, tail) = names.split_first()?;
+        if self.ambiguous.contains(first)
+            || self.defs.contains_key(first)
+            || self.children.contains_key(first)
+        {
+            return None;
+        }
+        let mut full = self
+            .imports
+            .get(first)
+            .cloned()
+            .unwrap_or_else(|| vec![*first]);
+        full.extend_from_slice(tail);
+        Some(full)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Index<'a> {
     modules: BTreeMap<String, Module<'a>>,
     parents: BTreeMap<String, Option<String>>,
-    opaque: BTreeSet<(String, String)>,
+    models: BTreeMap<(String, &'a str), Option<Model>>,
+}
+
+pub(crate) struct Model {
+    pub kind: AbstractKind,
+    pub definition: Arc<str>,
+}
+
+struct Implementation<'a> {
+    marker: Words<'a>,
+    target: Words<'a>,
+    params: Words<'a>,
+    body: Words<'a>,
+    declaration: Words<'a>,
+}
+
+impl<'a> Implementation<'a> {
+    fn marker(&self, module: &Module<'a>) -> Option<AbstractKind> {
+        let names = module.expand_import(&path(self.marker)?)?;
+        match names.as_slice() {
+            ["Model"] | ["std" | "core", "marker", "Model"] => Some(AbstractKind::Model),
+            ["Owns"] | ["std" | "core", "marker", "Owns"] => Some(AbstractKind::Owns),
+            _ => None,
+        }
+    }
+
+    fn read(&self, kind: AbstractKind, decl: &Decl, name: &str) -> Option<Model> {
+        // Specializations cannot be applied to every instantiation.
+        let mut vars = parts(self.params)
+            .filter_map(|param| match param {
+                ["const" | "level" | "'", var, ..] | [var, ..] => Some(*var),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        let pos = self
+            .target
+            .iter()
+            .position(|s| *s == "<")
+            .unwrap_or(self.target.len());
+        let (args, _) = binder(self.target, pos)?;
+        if parts(args).count() != parts(decl.params).count() {
+            return None;
+        }
+        for arg in parts(args) {
+            match arg {
+                [var] | ["'", var] if vars.remove(*var) => (),
+                _ => return None,
+            }
+        }
+        // Do not silently fall back to storage fields for a partial model.
+        let mut members = BTreeSet::new();
+        let mut i = 0;
+        while i < self.body.len() {
+            if let ["ghost", member, "=", "{", first, ..] = &self.body[i..] {
+                if *first != "}" && !members.insert(*member) {
+                    return None;
+                }
+            }
+            i = next(self.body, i);
+        }
+        let complete = match (kind, &decl.body) {
+            (AbstractKind::Owns, _) => members.contains("decode") && members.contains("definition"),
+            (AbstractKind::Model, Body::Enum(variants)) => {
+                !variants.is_empty()
+                    && parts(variants).all(|mut v| {
+                        while v.starts_with(&["#", "["]) {
+                            v = &v[next(v, 1)..];
+                        }
+                        v.first().is_some_and(|variant| members.contains(variant))
+                    })
+            }
+            (AbstractKind::Model, _) => members.contains(name),
+            _ => false,
+        };
+        (members.contains("Value") && complete).then(|| Model {
+            kind,
+            definition: self.declaration.join(" ").into(),
+        })
+    }
 }
 
 fn path<'a>(w: Words<'a>) -> Option<Vec<&'a str>> {
@@ -131,10 +229,10 @@ fn declaration<'a>(w: Words<'a>, at: usize) -> Option<(Decl<'a>, usize)> {
         ));
     }
     if w.get(i) == Some(&"where") || w.get(i) == Some(&"logic") {
-        i += find_top(&w[i..], "{")?;
+        i = qualifiers(w, i);
     }
     let body = match *w.get(i)? {
-        "{" if w[at] == "enum" => Body::Enum,
+        "{" if w[at] == "enum" => Body::Enum(&w[i + 1..next(w, i) - 1]),
         "(" => Body::Tuple(
             parts(&w[i + 1..next(w, i) - 1])
                 .map(|part| part.strip_prefix(&["pub"]).unwrap_or(part))
@@ -171,14 +269,23 @@ impl<'a> Index<'a> {
             index.scan(file, w, files, 0);
         }
         for (file, m) in &index.modules {
-            for ty in &m.models {
-                let Some(names) =
-                    path(&ty[..ty.iter().position(|t| *t == "<").unwrap_or(ty.len())])
+            for imp in &m.models {
+                let Some(kind) = imp.marker(m) else { continue };
+                let Some(names) = path(imp.target.split(|t| *t == "<").next().unwrap_or_default())
                 else {
                     continue;
                 };
                 if let Some((module, name)) = index.resolve(file, &names, 0) {
-                    index.opaque.insert((module, name.to_string()));
+                    let Some(decl) = index.modules[&module].defs.get(name) else {
+                        continue;
+                    };
+                    let model = imp.read(kind, decl, name);
+                    // Multiple implementations require a compiler to disambiguate.
+                    index
+                        .models
+                        .entry((module, name))
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(model);
                 }
             }
         }
@@ -222,6 +329,8 @@ impl<'a> Index<'a> {
                     }
                     i = next(w, i + 2);
                 }
+                // Precise captures in `impl Trait + use<T>` are not imports.
+                ["use", "<", ..] => i = angle_end(w, i + 1).unwrap_or(i + 1),
                 ["use", ..] => {
                     if let Some(end) = find_top(&w[i..], ";") {
                         import(&mut m, &[], &w[i + 1..i + end], 0);
@@ -241,7 +350,8 @@ impl<'a> Index<'a> {
                     }
                 }
                 ["impl", ..] => {
-                    if let Some((_, mut j)) = binder(w, i + 1) {
+                    if let Some((params, start)) = binder(w, i + 1) {
+                        let mut j = start;
                         while j < w.len() && !matches!(w[j], "{" | ";" | "for") {
                             j = if w[j] == "<" {
                                 angle_end(w, j).unwrap_or(j + 1)
@@ -249,11 +359,21 @@ impl<'a> Index<'a> {
                                 next(w, j)
                             };
                         }
-                        if w.get(j) == Some(&"for")
-                            && w[i..j].iter().any(|s| matches!(*s, "Model" | "Owns"))
-                        {
+                        if w.get(j) == Some(&"for") {
                             if let Some(end) = type_end(w, j + 1) {
-                                m.models.push(&w[j + 1..end]);
+                                let body = qualifiers(w, end);
+                                if w.get(body) == Some(&"{") {
+                                    let close = next(w, body);
+                                    m.models.push(Implementation {
+                                        marker: &w[start..j],
+                                        target: &w[j + 1..end],
+                                        params,
+                                        body: &w[body + 1..close - 1],
+                                        declaration: &w[i..close],
+                                    });
+                                    i = close;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -317,6 +437,41 @@ impl<'a> Index<'a> {
         self.modules[file].defs.contains_key(name)
     }
 
+    pub fn unresolved_import(&self, file: &str, ret: Words) -> Option<String> {
+        let [name] = ret else { return None };
+        let m = &self.modules[file];
+        let path = m.imports.get(name)?;
+        let first = *path.first()?;
+        if matches!(first, "std" | "core" | "crate" | "self" | "super")
+            || m.ambiguous.contains(name)
+            || m.children.contains_key(first)
+            || m.imports.contains_key(first)
+            || self.local(file, name)
+        {
+            return None;
+        }
+        Some(path.join("::"))
+    }
+
+    pub fn model(&self, file: &str, name: &'a str) -> Option<&Model> {
+        self.models
+            .get(&(file.to_owned(), name))
+            .and_then(Option::as_ref)
+    }
+
+    // Recognize a few wrapped standard types only by their full source path.
+    pub fn standard_wrapper(&self, file: &str, names: &[&str], arity: usize) -> bool {
+        let Some(full) = self.modules[file].expand_import(names) else {
+            return false;
+        };
+        matches!(
+            (full.as_slice(), arity),
+            (["std" | "core", "fmt", "Result"], 0)
+                | (["std" | "core", "fmt", "Formatter"], 0 | 1)
+                | (["std" | "core", "object", "RefDyn"], 2)
+        )
+    }
+
     pub fn lookup(
         &self,
         file: &str,
@@ -340,7 +495,7 @@ impl<'a> Index<'a> {
             }
         }
         let (scope, name) = self.resolve(file, names, 0)?;
-        if self.opaque.contains(&(scope.clone(), name.to_owned())) {
+        if matches!(self.models.get(&(scope.clone(), name)), Some(None)) {
             return None;
         }
         let m = self.modules.get(&scope)?;

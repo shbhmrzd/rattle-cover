@@ -216,3 +216,89 @@ fn direct_file_reports_only_that_file_with_adjacent_context() {
     );
     assert_eq!(v["files"][0]["path"], "api.rt");
 }
+
+#[test]
+fn git_review_of_logical_changes_reaches_unchanged_api() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    let model = "pub struct Id{raw:u8} impl Model for Id {
+        ghost Value = { ℕ }; ghost Id = { λ raw. raw }; }";
+    repo.write(
+        "src/lib.rt",
+        "mod data; pub fn zero()->data::Id ensures {result ≡ 0} {}",
+    );
+    repo.write("src/data.rt", model);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "original model"]);
+    repo.write(
+        "src/data.rt",
+        &model.replace("λ raw. raw", "λ raw. raw % 2"),
+    );
+    repo.git(&["commit", "-qam", "use parity as the public value"]);
+    let out = repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--json",
+            "--fail-on",
+            "review",
+        ],
+        1,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["review"], 1);
+    assert_eq!(v["summary"]["regressions"], 0);
+    assert_eq!(v["findings"][0]["path"], "src/lib.rt");
+    assert_eq!(v["findings"][0]["reason"], "logical output model changed");
+    assert!(!v.to_string().contains("raw"));
+}
+
+#[test]
+fn cli_separates_trait_members_and_unknown_specs_from_value_gaps() {
+    let repo = Sandbox::create();
+    repo.write(
+        "example.rt",
+        "fn shape()->impl Shape ensures { result-Shape.size ≡ 8 } {}
+        struct Pair{left:u8,right:u8}
+        fn pair()->Pair spec { λ run. total (λ _. any_effects) requires run
+                              (λ _ result. specs.ok result) } {}",
+    );
+    let out = repo.run(&["analyze", "example.rt", "--json", "--fail-on-gap"], 1);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["gaps"], 1);
+    assert_eq!(v["summary"]["unknown"], 2);
+    assert_eq!(v["summary"]["unknown_only_functions"], 1);
+    assert_eq!(v["summary"]["abstract_outputs"], 1);
+    assert_eq!(v["summary"]["spec_functions"], 1);
+    let f = &v["files"][0]["functions"];
+    assert_eq!(f[0]["abstract_outputs"]["result"], "impl_trait");
+    assert_eq!(f[0]["trait_members"][0], "result-Shape.size");
+    assert_eq!(f[1]["specs"][0], "total");
+    let text = String::from_utf8(repo.run(&["analyze", "example.rt"], 0).stdout).unwrap();
+    assert!(text.contains("result-Shape.size"));
+    assert!(text.contains("result (impl Trait)"));
+}
+
+#[test]
+fn diff_finds_missing_post_inside_a_triple() {
+    let s = Sandbox::create();
+    let a = "fn select(x:u8)->u8 spec { λ run. total (λ _ _. any_effects) (λ _ _. ⊤)
+                                       run (λ _ x result. result ≡ x) } {}";
+    s.write("before.rt", a);
+    s.write("after.rt", &a.replace("result ≡ x", "⊤"));
+    let o = s.run(
+        &[
+            "diff",
+            "before.rt",
+            "after.rt",
+            "--fail-on",
+            "regression",
+            "--markdown",
+        ],
+        1,
+    );
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.contains("equality → unmentioned"));
+}

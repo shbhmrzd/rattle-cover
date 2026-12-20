@@ -58,6 +58,10 @@ pub(super) fn references(fields: &mut Fields, term: Words, evidence: Evidence) -
             record(fields, &path, evidence);
         } else if fields.keys().any(|k| in_tree(k, &path)) {
             mark_tree(fields, &path, Evidence::Unknown);
+        } else if let Some((_, status)) = fields.iter_mut().find(|(k, _)| in_tree(&path, k)) {
+            // An unrecognized projection below a whole value says nothing
+            // about that value's siblings.
+            *status = (*status).max(Evidence::Unknown);
         } else {
             mark_tree(fields, name, Evidence::Unknown);
         }

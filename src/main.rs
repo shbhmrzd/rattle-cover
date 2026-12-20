@@ -28,6 +28,9 @@ struct Summary {
     unknown: usize,
     skipped: usize,
     whole_value_outputs: usize,
+    abstract_outputs: usize,
+    spec_functions: usize,
+    unknown_only_functions: usize,
 }
 
 #[derive(Serialize)]
@@ -51,10 +54,10 @@ fn render(report: &Report, gaps_only: bool) {
                                 f.name,
                                 b.condition,
                                 k,
-                                if f.whole_values.contains(k) {
-                                    " (whole value)"
-                                } else {
-                                    ""
+                                match f.abstract_outputs.get(k) {
+                                    Some(kind) => format!(" ({} only)", kind.label()),
+                                    None if f.whole_values.contains(k) => " (whole value)".into(),
+                                    None => String::new(),
                                 }
                             );
                         }
@@ -63,12 +66,21 @@ fn render(report: &Report, gaps_only: bool) {
                 continue;
             }
             println!("{}:{}  {}", file.path.display(), f.line, f.name);
+            if !f.specs.is_empty() {
+                println!("  Spec: {}", f.specs.join(", "));
+            }
+            for member in &f.trait_members {
+                println!("  Returned trait member: {member}");
+            }
             if !f.whole_values.is_empty() {
                 println!(
                     "  Whole values only: {}",
                     f.whole_values
                         .iter()
-                        .cloned()
+                        .map(|k| match f.abstract_outputs.get(k) {
+                            Some(kind) => format!("{k} ({})", kind.label()),
+                            None => k.clone(),
+                        })
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
@@ -92,6 +104,12 @@ fn render(report: &Report, gaps_only: bool) {
         "Functions {} | Branches {} | Unmentioned {} | Unknown {} | Skipped {} | Whole values {}",
         s.functions, s.branches, s.gaps, s.unknown, s.skipped, s.whole_value_outputs
     );
+    if s.abstract_outputs + s.spec_functions + s.unknown_only_functions > 0 {
+        println!(
+            "Abstract outputs {} | Functions with spec {} | Functions with only unknowns {}",
+            s.abstract_outputs, s.spec_functions, s.unknown_only_functions
+        );
+    }
     println!("Syntactic review only. No proof was checked.");
 }
 
@@ -145,6 +163,14 @@ fn run() -> Result<u8, String> {
         for f in &review.functions {
             summary.branches += f.branches.len();
             summary.whole_value_outputs += f.whole_values.len();
+            summary.abstract_outputs += f.abstract_outputs.len();
+            summary.spec_functions += usize::from(!f.specs.is_empty());
+            summary.unknown_only_functions += usize::from(
+                f.branches
+                    .iter()
+                    .flat_map(|b| b.fields.values())
+                    .all(|v| *v == Evidence::Unknown),
+            );
             for b in &f.branches {
                 for status in b.fields.values() {
                     match status {
