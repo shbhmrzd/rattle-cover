@@ -29,6 +29,18 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Survey a whole repository
+
+v0.9 analyzed **45,198 of 67,830 encountered signatures** across the full [upstream Rattle survey](docs/repository-coverage.md). Another 11,067 named `fn` patterns were outside the signature scan. The report separates unsupported signatures, opaque field evidence and unmentioned fields.
+
+```sh
+rattle-cover survey ../rattle --bazel --specs
+# From inside the repository being surveyed
+rattle-cover survey --git HEAD --bazel --specs --json > survey.json
+```
+
+Use `survey` to find the files and types that limit coverage. It continues past individual syntax errors and exits **1** when the report is partial. Both failures in the upstream survey are intentional error fixtures. Use `analyze` or `diff` for strict review of a smaller scope. [Read the counts and exit codes](docs/analysis.md#repository-survey).
+
 ## Investigate unknowns
 
 v0.8 classified **8 of the 10 previously unknown pairs** on the same 86 upstream files. A separate run with one matching spec file classified the last two, revealing one additional omission. See the [ten-case breakdown](docs/unknowns.md).

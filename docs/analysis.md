@@ -1,5 +1,25 @@
 # Reading a coverage report
 
+## Repository survey
+
+`survey [DIRECTORY]` scans regular `.rt` files below the directory, including untracked files. `survey --git REV` scans the entire committed tree from the current repository, even when run inside a subdirectory. Use a full commit ID for repeatable results. Both modes skip `.git`, include directories named `target` and list `.rt` symlinks without following them. A local build directory can contain generated sources. Prefer Git mode when measuring checked-in code.
+
+The same module lookup and optional `--bazel` and `--specs` rules apply as in `analyze`. The scanner builds one shared index, excluding files that fail tokenization. A later signature scan error discards that file’s findings. Its indexed types can still supply context to other files. Missing context can cause additional skips.
+
+`survey --json` emits schema version 1. Use `files[path].counts` to locate problems and `files[path].skipped` for names, line numbers and reasons when present. The top-level `counts` sums the successful file rows. `errors` maps failed paths to diagnostics. `symlinks` lists skipped links. `source_paths` counts regular files and links, `regular_files` includes failures, `scanned_files` excludes failures and `files_with_functions` counts reports containing at least one analyzed function.
+
+| Count | Interpretation |
+| --- | --- |
+| `named_fn_tokens`, `outside_scope` | The lexer finds `fn name(` or `fn name<` patterns anywhere in each scanned file. The second count tracks those the signature scanner never visited. Macros and malformed declarations can make lexical counts differ from real functions. |
+| `analyzed`, `skipped` | Signatures yielding output analysis and signatures with an explicit skip reason. Their sum is the denominator for the displayed analysis rate. A malformed signature can be skipped without matching the lexical pattern. |
+| `no_output`, `skip_reasons` | A subset of skips without a supported output, and the report-wide histogram of all skip reasons. Unresolved import paths are grouped. |
+| `with_postcondition` | Analyzed functions with an explicit `ensures` or supported triple postcondition. |
+| `with_reference`, `fully_referenced`, `unknown_only` | Analyzed functions with at least one reference, references on all pairs, or only unknowns. These counts can overlap with the postcondition count. |
+| `field_outcomes` | Sum of `referenced`, `conditional`, `unmentioned` and `unknown`. References include mentions, selectors, equalities and preservation. Conditional references are counted separately. |
+| `unknown_state`, `unmentioned_without_postcondition` | Subsets of unknown pairs on mutable state or IO, and unmentioned pairs in functions lacking a recognized postcondition. |
+
+Exit **0** means every selected regular source produced a report, including files with no eligible functions. Exit **1** includes the partial report and all per-file errors, even if every file failed. Exit **2** covers invalid arguments, unreadable inputs, invalid UTF-8, Git errors and absence of regular source files. Existing `analyze` and `diff` error and failure policies are unchanged.
+
 ## Supported source
 
 The scanner reads file-level functions and inherent methods, including generic implementations on local and explicitly imported types. It tracks return values and the final state of direct mutable arguments such as `&mut self`. Explicit `ensures` clauses and supported `spec` postconditions supply the evidence. The scanner can read signatures containing bounds, `where` clauses and other supported clauses without treating cancellation, preconditions or termination conditions as postconditions.
