@@ -13,7 +13,7 @@ fn report_is_json_and_informational_by_default() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
     assert_eq!(r["summary"]["gaps"], 6);
-    assert_eq!(r["summary"]["functions"], 14);
+    assert_eq!(r["summary"]["functions"], 15);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -179,4 +179,27 @@ fn wallet_finds_a_missing_field_only_after_applying_the_callback() {
         serde_json::json!({"w.new.owner":"preserved","w.new.balance":"mentioned","w.new.limit":"unmentioned"})
     );
     assert_eq!(f["predicates"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn counter_keeps_separate_case_guards_in_the_json_report() {
+    let out = run(&[
+        "analyze",
+        "examples/counter",
+        "--specs",
+        "--json",
+        "--fail-on-gap",
+    ]);
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let b = &report["files"][0]["functions"][0]["branches"][0];
+    assert_eq!(b["fields"]["c.new.limit"], "conditional");
+    assert_eq!(
+        b["conditions"]["c.new.limit"],
+        serde_json::json!(["requested matches none"])
+    );
+    assert_eq!(
+        b["conditions"]["c.new.owner"],
+        serde_json::json!(["requested matches none", "requested matches some"])
+    );
 }

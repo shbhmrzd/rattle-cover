@@ -4,6 +4,7 @@ mod callback;
 mod guard;
 mod parse;
 mod patterns;
+mod records;
 
 use crate::{
     evidence::{in_tree, mark_tree, preserved, references},
@@ -48,6 +49,7 @@ struct Definition<'a> {
     terms: Vec<Vec<&'a str>>,
     origin: Predicate,
     accessor: bool,
+    builder: bool,
     captures: Vec<(usize, &'a str)>,
     forward: usize,
     slots: Vec<Option<usize>>,
@@ -386,10 +388,12 @@ impl<'a> Catalog<'a> {
                                     .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, path))
                         })
                         .collect();
-                    let captures = args
-                        .iter()
-                        .any(|a| a.starts_with("#fn:") || a.starts_with("#case:"));
-                    if def.accessor
+                    let captures = args.iter().any(|a| {
+                        a.starts_with("#fn:")
+                            || a.starts_with("#case:")
+                            || a.starts_with("#record:")
+                    });
+                    if !def.predicate()
                         || (candidates.is_empty() && !captures)
                         || args.len() != def.arity()
                     {
@@ -571,7 +575,8 @@ impl<'a> Catalog<'a> {
             return self.eliminate(frame, term, out, fields, depth);
         }
         if frame.forwarded.is_empty() && term.contains(&"→") {
-            if let Some(test) = guard::implication(term, env) {
+            let display: Env = env.iter().map(|(&k, &p)| (k, out.display(p))).collect();
+            if let Some(test) = guard::implication(term, &display) {
                 for premise in test.premises {
                     // A test of a field is not evidence for the conclusion.
                     self.protect_implicit(frame, premise, out);
@@ -598,7 +603,7 @@ impl<'a> Catalog<'a> {
             }
             return Some(());
         }
-        if let Some((inner, tail)) = self.resolve(frame, term).filter(|(d, _)| !d.accessor) {
+        if let Some((inner, tail)) = self.resolve(frame, term).filter(|(d, _)| d.predicate()) {
             if let Some(mut actual) = self.bind(frame, inner, tail, out, fields) {
                 let common = frame.common(inner);
                 let mut full = frame.prefix(inner);
@@ -645,6 +650,7 @@ impl<'a> Catalog<'a> {
                 for origin in [sa, sb].into_iter().flatten() {
                     out.note(origin)
                 }
+                let (a, b) = (out.project(a), out.project(b));
                 for (new, old) in [(&a, &b), (&b, &a)] {
                     let read = if preserved(new, old) {
                         Evidence::Preserved
@@ -716,6 +722,9 @@ struct Frame<'a> {
 }
 
 impl Definition<'_> {
+    fn predicate(&self) -> bool {
+        !self.accessor && !self.builder
+    }
     fn arity(&self) -> usize {
         self.params.len() + self.forward
     }
@@ -828,6 +837,7 @@ fn arguments(mut w: Words, env: Option<&Env>, fields: &Fields) -> Option<Vec<Str
 
 #[derive(Default)]
 struct Expansion {
+    records: Vec<records::Record>,
     variants: Vec<(String, Vec<String>)>,
     callbacks: Vec<std::rc::Rc<callback::Closure>>,
     under: Vec<String>,
@@ -879,6 +889,7 @@ impl Expansion {
     }
 
     fn read(&mut self, path: String, mut evidence: Evidence) {
+        let path = self.project(path);
         if !self.under.is_empty() && evidence > Evidence::Unknown {
             if evidence == Evidence::Preserved {
                 self.copies
@@ -903,6 +914,7 @@ impl Expansion {
         let (new, n) = path(&w[..at], Some(env))?;
         let rhs = outer(&w[at + 1..]).strip_prefix(&["record"])?;
         let (old, end) = path(rhs, Some(env))?;
+        let (new, old) = (self.project(new), self.project(old));
         if at != n
             || !preserved(&new, &old)
             || rhs.get(end) != Some(&"{")

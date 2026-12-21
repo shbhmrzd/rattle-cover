@@ -29,6 +29,26 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Review a pattern match
+
+The [counter example](examples/counter/src/lib.rt) takes an optional value. Its [predicate](examples/counter/specs/Lib.antt) copies the entire counter when there is no request. When a value is supplied, it preserves the owner and sets the value.
+
+```sh
+rattle-cover analyze examples/counter --specs
+```
+
+```text
+    c.new.limit    conditional
+      when requested matches none
+    c.new.owner    conditional
+      when requested matches none
+      when requested matches some
+```
+
+The limit has a guarantee only in the `none` case. Removing the owner guarantee from the `some` case triggers a regression in `diff --git --specs` even though the other case still mentions the owner.
+
+On the pinned upstream revision, v0.14 classified **84,303 of 328,667 unknown pairs (25.6%)**. Of these, 47,673 have positive evidence and 36,630 have no detected reference. See the [comparison](docs/pattern-coverage.md) and [resolution rules](docs/analysis.md#pattern-matching-and-constructor-payloads).
+
 ## Follow an applied lambda
 
 The [wallet contract](examples/wallet/src/lib.rt) passes a lambda to [`Check`](examples/wallet/specs/Lib.antt). Which guarantees survive the call?

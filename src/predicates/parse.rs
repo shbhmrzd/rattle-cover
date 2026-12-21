@@ -384,6 +384,7 @@ fn collect<'a>(
         }
         let mut slots = ctx.slots.clone();
         let mut arms = None;
+        let mut builder = false;
         let (name, params, terms, source, accessor, forward) = match words {
             ["pub", "record", name, rest @ ..] if declarations.get(name) == Some(&1) => {
                 let Some(start) = block.iter().position(|r| r.words.last() == Some(&"where"))
@@ -465,7 +466,12 @@ fn collect<'a>(
                     && eq.get(at + 2) == Some(&".")
                     && super::path(&eq[at + 1..], None)
                         .is_some_and(|(_, n)| n == eq.len() - at - 1);
-                let forward = if accessor {
+                builder = ctx.captures.is_empty()
+                    && !vars.is_empty()
+                    && !ty.contains(&"Type")
+                    && ty.iter().filter(|t| **t == "→").count() == vars.len()
+                    && eq[at + 1..].starts_with(&["record", "{"]);
+                let forward = if accessor || builder {
                     if !ctx.captures.is_empty() {
                         continue;
                     }
@@ -521,6 +527,7 @@ fn collect<'a>(
                 slots,
                 arms,
                 accessor,
+                builder,
                 forward,
             },
         );

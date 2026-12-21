@@ -16,7 +16,7 @@ struct Arm<'a> {
     body: Vec<&'a str>,
 }
 
-fn tag(w: Words) -> Option<(String, usize)> {
+fn constructor_tag(w: Words) -> Option<(String, usize)> {
     let (name, n) = path(w, None)?;
     if let Some((module, variant)) = name.rsplit_once('.') {
         if !module.starts_with(char::is_uppercase) || !ident(variant) {
@@ -77,7 +77,7 @@ fn pattern<'a>(
         } else {
             &w[..n]
         };
-        if let Some((name, start)) = tag(item) {
+        if let Some((name, start)) = constructor_tag(item) {
             if selected.is_some() || !valid_arity(&name, item.len() - start) {
                 return None;
             }
@@ -91,7 +91,7 @@ fn pattern<'a>(
     }
     let (index, tag, payload) = selected?;
     for &p in params.iter().chain(&payload) {
-        if p != "_" && (!ident(p) || !used.insert(p)) {
+        if p != "_" && (!ident(p) || constructor_tag(&[p]).is_some() || !used.insert(p)) {
             return None;
         }
     }
@@ -132,6 +132,7 @@ impl<'a> Cases<'a> {
             "Option.Some" | "Option.None" => Some(["Option.Some", "Option.None"]),
             "Result.Ok" | "Result.Err" => Some(["Result.Ok", "Result.Err"]),
             "Bool.true" | "Bool.false" => Some(["Bool.true", "Bool.false"]),
+            _ if matches!(family(&first.tag), "Option" | "Result" | "Bool") => return None,
             _ => None,
         } {
             if tags != BTreeSet::from(required) {
@@ -193,16 +194,19 @@ impl<'a> Cases<'a> {
             let n = find_top(w, "|").unwrap_or(w.len());
             let at = find_top(&w[..n], "↦")?;
             let head = &w[..at];
-            let (name, k) = tag(head)?;
+            let (name, k) = constructor_tag(head)?;
             let payload = head[k..].to_vec();
             if !valid_arity(&name, payload.len()) || at + 1 == n || rows.len() >= 32 {
                 return None;
             }
             let mut used = BTreeSet::new();
-            if payload
-                .iter()
-                .any(|v| *v != "_" && (!ident(v) || env.contains_key(v) || !used.insert(v)))
-            {
+            if payload.iter().any(|v| {
+                *v != "_"
+                    && (!ident(v)
+                        || constructor_tag(&[v]).is_some()
+                        || env.contains_key(v)
+                        || !used.insert(v))
+            }) {
                 return None;
             }
             let body = w[at + 1..n].to_vec();
@@ -323,8 +327,9 @@ impl Catalog<'_> {
         if next(rest, at) != rest.len() || rest.last() != Some(&"]") {
             return None;
         }
+        let cases = Cases::inline(&rest[at + 1..rest.len() - 1], &frame.env)?;
         let operand = outer(&rest[..at]);
-        let value = if let Some(value) = out.constructor(operand, &frame.env) {
+        let value = if let Some(value) = out.constructor(operand, &frame.env, Some(&cases)) {
             value
         } else {
             let (value, n) = path(operand, Some(&frame.env))?;
@@ -333,7 +338,6 @@ impl Catalog<'_> {
             }
             value
         };
-        let cases = Cases::inline(&rest[at + 1..rest.len() - 1], &frame.env)?;
         self.match_cases(&cases, frame, &[value], out, fields, depth)
     }
 }
@@ -345,32 +349,41 @@ impl Expansion {
             .cloned()
     }
 
-    pub(super) fn constructor(&mut self, w: Words, env: &Env) -> Option<String> {
-        let (name, n) = tag(w)?;
+    pub(super) fn constructor(
+        &mut self,
+        w: Words,
+        env: &Env,
+        expected: Option<&Cases>,
+    ) -> Option<String> {
+        let (name, n) = constructor_tag(w)?;
         if env.contains_key(w.first()?) || self.variants.len() >= super::MAX_CALLS {
             return None;
         }
-        if !matches!(
-            name.as_str(),
-            "Ok" | "Err"
-                | "Some"
-                | "some"
-                | "None"
-                | "none"
-                | "Option.some"
-                | "Option.none"
-                | "Result.Ok"
-                | "Result.Err"
-                | "true"
-                | "false"
-        ) {
+        // Qualified custom constructors need an exact arm in the
+        // predicate receiving this argument. Never match by suffix.
+        if let Some(cases) = expected {
+            if !cases.arms.iter().any(|arm| arm.tag == name) {
+                return None;
+            }
+        } else if !matches!(family(&name), "Option" | "option" | "Result" | "Bool") {
             return None;
         }
         let mut args = vec![];
         let mut rest = &w[n..];
         while !rest.is_empty() {
-            let (v, k) = path(rest, Some(env))?;
-            if v.starts_with('#') {
+            let (v, k) = if rest[0] == "(" {
+                let end = next(rest, 0);
+                let arg = outer(&rest[..end]);
+                let (p, len) = path(arg, Some(env))?;
+                if len != arg.len() {
+                    return None;
+                }
+                (p, end)
+            } else {
+                path(rest, Some(env))?
+            };
+            let v = self.project(v);
+            if v.starts_with('#') || args.len() >= 8 {
                 return None;
             }
             args.push(v);

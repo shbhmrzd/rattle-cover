@@ -964,3 +964,37 @@ fn a_spec_only_edit_inside_an_applied_callback_reaches_git_diff() {
         .unwrap()
         .contains("w.new.balance"));
 }
+
+#[test]
+fn git_diff_surfaces_a_lost_constructor_guard_in_an_unchanged_caller() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    repo.write("src/lib.rt", include_str!("../examples/counter/src/lib.rt"));
+    let spec = include_str!("../examples/counter/specs/Lib.antt");
+    repo.write("specs/Lib.antt", spec);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "original"]);
+    repo.write(
+        "specs/Lib.antt",
+        &spec.replace("(after.owner ≡ before.owner) × ", ""),
+    );
+    repo.git(&["commit", "-qam", "drop owner from the some case"]);
+    repo.write("specs/Lib.antt", spec);
+    let out = repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--fail-on",
+            "regression",
+            "--json",
+        ],
+        1,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["regressions"], 1);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("requested matches some") && text.contains("c.new.owner"));
+}

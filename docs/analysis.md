@@ -123,9 +123,9 @@ The predicate pass only refines **unknown** paths under an expanded result or mu
 
 - With `--specs`, use a crate or workspace directory containing `src/lib.rt` or `src/main.rt` and `specs/Lib.antt`. Local calls such as `specs.Cleared` can also follow public submodules. The scanner reads regular AnTT files under `specs/` within the snapshot. Symlinked specifications are skipped.
 - Add `--bazel` to resolve explicit `from Rattle.pkg.specs.Check use Valid as P` or `use Rattle.pkg.specs.Check as C` imports in file-level ghost blocks and AnTT modules. The package must match the current target or a direct literal build dependency. Ambiguous names and missing edges remain unresolved.
-- Supported declarations are public single equations returning `Type` with named arguments and record predicates with public fields. The scanner substitutes complete argument paths through conjunctions and nested predicate calls. It recognizes simple unary field selectors on either side of an equality. It assumes well-typed inputs and does no type checking or evaluation.
+- Supported declarations include public single equations returning `Type` with named arguments, [constructor cases](#pattern-matching-and-constructor-payloads) and record predicates with public fields. The scanner substitutes complete argument paths through conjunctions and nested predicate calls. It recognizes simple unary field selectors on either side of an equality. It assumes well-typed inputs and does no type checking or evaluation.
 - Matching old and new projections of the same argument imply syntactic preservation, in either order. In `new ≡ record old { p.a = value }`, unchanged siblings are preserved if all overrides map to distinct, nonoverlapping paths. The update alone leaves `p.a` unknown.
-- An opaque use of the entire record blocks omission findings for its descendants. Passing a nested record to an opaque predicate protects that subtree. Guarded reads do not establish unconditional references. At least one unconditional observation is required before inferring omissions. Pattern equations, overlapping selectors, specification triples and complex arguments can prevent expansion. The pass limits recursion and the number of calls it follows.
+- An opaque use of the entire record blocks omission findings for its descendants. Passing a nested record to an opaque predicate protects that subtree. Guarded reads do not establish unconditional references. At least one unconditional observation is required before inferring omissions. Overlapping patterns, ambiguous selectors, specification triples and complex arguments can prevent expansion. The pass limits recursion and the number of calls it follows.
 
 In analysis JSON, `predicates` gives the source path, name and definition line for the expansion. The optional `resolved_unknowns` counts preserved, mentioned, conditional and unmentioned pairs recovered by this pass. These are totals for the current analysis. To measure changes between releases, compare the same field paths and outcomes. Both fields are absent when nothing changed. Predicate bodies stay out of reports. With `diff --specs`, editing a used definition can trigger review even when the caller and its labels are unchanged. Comment and line shifts alone do not trigger this check.
 
@@ -171,6 +171,18 @@ Run `rattle-cover analyze examples/wallet --specs`. The [contract](../examples/w
 - **Limits.** The pass allows 16 nested expansion levels and 128 applied calls per outcome. A failed expansion supplies no partial evidence. Another conjunct can still establish a guarantee. Arbitrary pattern matching, computed callbacks and recursive or ambiguous definitions can leave fields unknown. The scanner assumes well-typed input and does no proof checking.
 
 The [v0.13 comparison](callback-coverage.md) separates the public re-export checkpoint from the complete resolver.
+
+## Pattern matching and constructor payloads
+
+Run `rattle-cover analyze examples/counter --specs`. The [two equations](../examples/counter/specs/Lib.antt) constrain the limit only when the request is absent. With an unknown request, the scanner records the evidence under `requested matches none` or `requested matches some`. It keeps the original outcome and field inventory. If both cases reference a field, both conditions remain visible. Losing one of them is a regression.
+
+- A public predicate can have 2–32 contiguous equations with the same arity and one constructor column. Each arm gets its own arguments, including the surrounding anonymous module parameters. The scanner also handles a simple `elim value [ ... ]` expression as a predicate body.
+- Standard pairs include `some` and `none`, `Some` and `None`, `Ok` and `Err`, and `true` and `false`. Qualified names such as `Step.Done` and `Step.Enters` must share a prefix. The scanner assumes well-typed inputs. It does not infer exhaustiveness for custom types.
+- An explicit constructor with simple path arguments selects its matching equation. For example, passing `(Ok x.new)` to a predicate with pattern `(Ok p)` lets `p.owner ≡ x.old.owner` establish preservation. An unknown constructor instead binds a symbolic payload. A guard can display `payload(result, Ok, 0)` for its first argument. The scanner never treats this as a field on `result`.
+- Public record builders can package several arguments. For `both r s = record { r = r; s = s }`, projecting `.r` from `both a.new b.new` reaches only `a.new`. A member built by an opaque computation stays opaque. A separate simple member can still supply evidence. Named selectors such as `items_of` can also pass a path into another predicate.
+- Repeated binders, overlapping cases, mixed constructor families, nested destructuring, catch-all alternatives and duplicate record members can prevent expansion. Wildcards may discard individual payloads or unrelated arguments. Unsupported calls cannot supply a preservation claim. The existing depth and call limits apply.
+
+The [comparison](pattern-coverage.md) separates the initial pattern equations from the full build, including record projections and selector arguments.
 
 ## Local spec helpers
 

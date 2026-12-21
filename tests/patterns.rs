@@ -125,3 +125,139 @@ fn ambiguous_inconsistent_or_shadowed_patterns_are_opaque() {
     );
     assert!(f.resolved_unknowns.is_empty());
 }
+
+const BUILD: &str = "pub together : Pair → Pair → Combined
+together first second = record { left = first; right = second }
+pub Keep : Combined → Combined → Type 0
+Keep old new = (new.left.a ≡ old.left.a) × (new.right.b ≡ old.right.b)";
+
+fn joined(spec: &str, call: &str) -> Function {
+    let src = format!(
+        "pub struct Pair {{ a:u8, b:u8 }} fn f(x:&mut Pair,y:&mut Pair) ensures {{ {call} }} {{}}"
+    );
+    let files = BTreeMap::from([
+        ("src/lib.rt".into(), src),
+        ("specs/Lib.antt".into(), spec.into()),
+    ]);
+    analyze_files(&files)
+        .unwrap()
+        .remove("src/lib.rt")
+        .unwrap()
+        .functions
+        .remove(0)
+}
+const KEEP: &str = "specs.Keep (specs.together x.old y.old) (specs.together x.new y.new)";
+
+#[test]
+fn record_members_have_independent_roots_and_can_be_reordered() {
+    let f = joined(BUILD, KEEP);
+    let fields = &f.branches[0].fields;
+    assert_eq!(fields["x.new.a"], Preserved);
+    assert_eq!(fields["x.new.b"], Unknown);
+    assert_eq!(fields["y.new.b"], Preserved);
+    assert_eq!(fields["y.new.a"], Unknown);
+    assert!(f.predicates.iter().any(|p| p.name == "together"));
+    let f = joined(BUILD, &KEEP.replace("x.new y.new", "y.new x.new"));
+    assert_eq!(f.branches[0].fields["y.new.a"], Mentioned);
+    assert_eq!(f.branches[0].fields["x.new.b"], Mentioned);
+    assert!(!f.branches[0].fields.values().any(|v| *v == Preserved));
+}
+
+#[test]
+fn computed_duplicate_private_and_malformed_members_do_not_supply_aliases() {
+    let f = joined(
+        &BUILD.replace("left = first", "left = Transform first"),
+        KEEP,
+    );
+    assert_eq!(f.branches[0].fields["x.new.a"], Unknown);
+    assert_eq!(f.branches[0].fields["y.new.b"], Preserved);
+    for invalid in [
+        BUILD.replace("left = first", "right = first"),
+        BUILD.replace("left = first", "left = "),
+        BUILD.replace("pub together", "together"),
+        BUILD.replace("Pair → Pair → Combined", "Pair → Combined"),
+    ] {
+        let f = joined(&invalid, KEEP);
+        assert!(f.resolved_unknowns.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
+fn reader_copy_excludes_overrides_and_retains_constructor_guard() {
+    let spec = format!(
+        "{BUILD}\npub Reads : Combined → Combined → Type 0
+Reads old new = Ready old → new.left ≡ record old.left {{ b = new.left.b }}"
+    );
+    let f = joined(&spec, &KEEP.replace("specs.Keep", "specs.Reads"));
+    let b = &f.branches[0];
+    assert_eq!(b.fields["x.new.a"], Conditional);
+    assert!(b.conditions["x.new.a"].contains("Ready (together x.old y.old)"));
+    assert!(["x.new.b", "y.new.a", "y.new.b"]
+        .iter()
+        .all(|k| b.fields[*k] == Unknown));
+    assert!(!serde_json::to_string(&f).unwrap().contains("#record"));
+}
+
+#[test]
+fn selectors_pass_exact_projections_to_nested_predicates() {
+    let spec = "pub id : Pair → Value
+id it = it.a
+pub Over : Value → Pair → Type 0
+Over key now = id now ≡ key
+pub Same : Pair → Pair → Type 0
+Same old new = Over (id old) new";
+    let f = check(spec, "specs.Same x.old x.new");
+    assert_eq!(f.branches[0].fields["x.new.a"], Preserved);
+    assert_eq!(f.branches[0].fields["x.new.b"], Unmentioned);
+    assert!(f.predicates.iter().any(|p| p.name == "id"));
+    let f = check(
+        &spec.replace("Over (id old) new", "Over (id old) new × Opaque new"),
+        "specs.Same x.old x.new",
+    );
+    assert_eq!(f.branches[0].fields["x.new.b"], Unknown);
+}
+
+#[test]
+fn a_named_callback_can_capture_a_built_record() {
+    let spec = format!(
+        "{BUILD}\npub Apply : (Combined → Type 0) → Combined → Type 0
+Apply P c = P c"
+    );
+    let f = joined(
+        &spec,
+        "specs.Apply (specs.Keep (specs.together x.old y.old)) (specs.together x.new y.new)",
+    );
+    assert_eq!(f.branches[0].fields["x.new.a"], Preserved);
+    assert_eq!(f.branches[0].fields["y.new.b"], Preserved);
+}
+
+#[test]
+fn explicit_qualified_payloads_bind_by_position_and_exact_tag() {
+    let spec = "pub Act : Action → Type 0
+Act (Action.Copy before after) = after.b ≡ before.b
+Act Action.Nothing = Unit";
+    let f = check(spec, "specs.Act (Action.Copy (x.old) x.new)");
+    assert_eq!(f.branches[0].fields["x.new.b"], Preserved);
+    for wrong in [
+        "Other.Copy x.old x.new",
+        "Action.Copy x.new",
+        "Action.Copy x.old x.new x.new",
+    ] {
+        let f = check(spec, &format!("specs.Act ({wrong})"));
+        assert!(f.resolved_unknowns.is_empty(), "{wrong}");
+    }
+}
+
+#[test]
+fn unknown_case_and_opaque_capture_cannot_hide_unused_outputs() {
+    for expr in [
+        "elim choice [ true ↦ Good s.a | _ ↦ Never ]",
+        "elim choice [ true ↦ Good s.a | false ↦ Bad s.b | true ↦ Good s.b ]",
+        "elim choice [ true ↦ Good s.a | false ↦ Bad s.b | ]",
+    ] {
+        let spec = format!("pub Test : Pair → Bool → Type 0\nTest s choice = {expr}");
+        assert!(check(&spec, "specs.Test x.new flag")
+            .resolved_unknowns
+            .is_empty());
+    }
+}

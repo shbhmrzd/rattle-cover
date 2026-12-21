@@ -1,0 +1,14 @@
+// With no request, the entire counter must stay unchanged.
+pub struct Counter {
+    pub owner: u64,
+    pub value: u64,
+    pub limit: u64,
+}
+
+pub fn update(c: &mut Counter, requested: Option<u64>)
+    ensures { specs.Updates c.old c.new requested }
+{
+    if let Some(value) = requested {
+        c.value = value;
+    }
+}

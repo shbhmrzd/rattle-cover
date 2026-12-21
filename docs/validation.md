@@ -1,11 +1,35 @@
 # Checking against Anthropic’s examples
 
+## Pattern comparison
+
+The [v0.14 comparison](pattern-coverage.md) uses v0.13, the [pattern-only commit](https://github.com/shbhmrzd/rattle-cover/commit/a98680a5bf9b0caae0f0d96847c9f33bef2c6f7a) and the complete v0.14 checkout. Use Git with the repository history available, Python 3.9 or later and the same stable Rust toolchain for all three builds. Run from the project root.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+mkdir -p target/v13/release target/pattern-control/release
+git archive 666bfc1bd9aaa77bea813b2c33aa20043b533835 Cargo.toml Cargo.lock src | tar -x -C target/v13
+git archive a98680a5bf9b0caae0f0d96847c9f33bef2c6f7a Cargo.toml Cargo.lock src | tar -x -C target/pattern-control
+for name in v13 pattern-control; do
+  cargo build --release --locked --manifest-path "target/$name/Cargo.toml" --target-dir target/pattern-bench
+  cp target/pattern-bench/release/rattle-cover target/pattern-bench/release/librattle_cover.rlib "target/$name/release/"
+done
+cargo clean --release --target-dir target/pattern-bench -p rattle-cover
+cargo build --release --locked --target-dir target/pattern-bench
+python3 -B scripts/check_patterns.py ../rattle --current target/pattern-bench/release \
+  --report target/pattern-coverage.md --csv target/pattern-coverage.csv
+cmp docs/pattern-coverage.md target/pattern-coverage.md
+```
+
+Use a fresh benchmark directory when repeating the procedure. The two v0.14 builds share a version number. The clean step removes the project’s cached benchmark artifacts between builds and keeps their shared dependencies. The script matches the pinned Git tree without editing the Rattle checkout.
+
+Each row links to an upstream declaration. The four new labels and `still_unknown` sum to `unknown_v013`. The `resolved_state` column counts the mutable state and IO subset. The script checks the intermediate result, compares the same field keys across builds and reconciles every declaration with independent command-line surveys.
+
 ## Callback comparison
 
 The [v0.13 report](callback-coverage.md) compares v0.12 with two builds from the same pull request. The [first commit](https://github.com/shbhmrzd/rattle-cover/commit/e485686b93e41d15f47315f1c7d9529ef6c7776d) adds public re-exports. The final build adds higher-order resolution. Use a checkout with its Git history available, Python 3.9 or later and one stable Rust toolchain. The script reads the pinned revision directly from a sibling clone of Rattle.
 
 ```sh
-git clone https://github.com/anthropics/rattle.git ../rattle
+# Reuse the upstream clone and target/v13 source snapshot above
 mkdir -p target/v12-src/release target/export-control/release
 git archive 1072bb99fd4af782785545b6535b9df386b9f96d Cargo.toml Cargo.lock src | tar -x -C target/v12-src
 git archive e485686b93e41d15f47315f1c7d9529ef6c7776d Cargo.toml Cargo.lock src | tar -x -C target/export-control
@@ -14,7 +38,7 @@ for name in v12-src export-control; do
   cp target/bench/release/rattle-cover target/bench/release/librattle_cover.rlib "target/$name/release/"
 done
 cargo clean --release --target-dir target/bench -p rattle-cover
-cargo build --release --locked --target-dir target/bench
+cargo build --release --locked --manifest-path target/v13/Cargo.toml --target-dir target/bench
 python3 -B scripts/check_callbacks.py ../rattle \
   --report target/callback-coverage.md --csv target/callback-coverage.csv
 cmp docs/callback-coverage.md target/callback-coverage.md

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Trace v0.12 unknowns through public re-exports and higher-order predicates."""
 import argparse
-import subprocess
 from collections import Counter
 from pathlib import Path
 
-from check_guards import FLAGS, compare, evidence, write_csv
-from survey_upstream import REV, URL, inventory, require, run
+from check_guards import stages, write_csv
+from survey_upstream import REV, URL, require
 
 ALLOWED = {
     ("conditional", "preserved"), ("conditional", "mentioned"),
@@ -15,26 +14,11 @@ ALLOWED = {
 
 
 def measure(repo, baseline, exports, current):
-    files, links = inventory(repo)
-
-    def survey(directory, version):
-        binary = (directory / "rattle-cover").resolve()
-        actual = subprocess.check_output([binary, "--version"], text=True).strip()
-        require(actual == f"rattle-cover {version}", f"Wrong binary at {binary}")
-        return run(repo, binary, FLAGS + ["--signatures"], files, links)
-
-    before = survey(baseline, "0.12.0")
-
-    def match(directory, after):
-        lines = evidence(repo, baseline, directory, current / "deps")
-        return compare(lines, before, after, initial=394654, allow_changes=ALLOWED)
-
-    control, _ = match(exports, survey(exports, "0.13.0"))
+    rows, changes, before, after, control, _ = stages(
+        repo, baseline, exports, current, versions=("0.12.0", "0.13.0"),
+        initial=394654, allowed=ALLOWED)
     checkpoint = sum(row["original"] - row["unknown"] for row in control.values())
     require(checkpoint == 59550, "Wrong public re-export checkpoint")
-    after = survey(current, "0.13.0")
-    rows, changes = match(current, after)
-    require(rows.keys() == control.keys(), "Baseline functions changed")
     return rows, changes, before, after, checkpoint
 
 
