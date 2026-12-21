@@ -29,6 +29,24 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Follow an applied lambda
+
+The [wallet contract](examples/wallet/src/lib.rt) passes a lambda to [`Check`](examples/wallet/specs/Lib.antt). Which guarantees survive the call?
+
+```sh
+rattle-cover analyze examples/wallet --specs
+```
+
+```text
+    w.new.balance  mentioned
+    w.new.limit    unmentioned
+    w.new.owner    preserved
+```
+
+The lambda compares the owner with its old value and calls `Empty` on the final wallet. That predicate reads the balance. Neither mentions the limit. Without `--specs` all three fields are unknown. Change the definition of `Empty` and `diff --git` can flag its unchanged caller.
+
+On the pinned Rattle checkout, v0.13 classified **65,987 of 394,654 unknown pairs (16.7%)**. Public re-exports alone accounted for 59,550. The complete resolver added 6,437 more on net. See the [comparison](docs/callback-coverage.md) and [supported callback forms](docs/analysis.md#higher-order-predicates-and-lambdas).
+
 ## Check a guarded predicate
 
 The [queue example](examples/queue/src/lib.rt) promises `specs.Clears q.old q.new`. Its [definition](examples/queue/specs/Lib.antt) inherits both arguments from an anonymous module. It preserves the owner on every return. Its constraint on the new count and limit depends on whether the old queue was valid.

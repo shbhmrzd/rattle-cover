@@ -932,3 +932,35 @@ fn git_diff_detects_changed_module_guards_and_ignores_only_line_moves() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["summary"]["regressions"], 2);
 }
+
+#[test]
+fn a_spec_only_edit_inside_an_applied_callback_reaches_git_diff() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    repo.write("src/lib.rt", include_str!("../examples/wallet/src/lib.rt"));
+    let spec = include_str!("../examples/wallet/specs/Lib.antt");
+    repo.write("specs/Lib.antt", spec);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "original"]);
+    repo.write("specs/Lib.antt", &spec.replace("balance ≡ 0", "owner ≡ 0"));
+    repo.git(&["commit", "-qam", "weaken callback"]);
+    repo.write("specs/Lib.antt", spec);
+    let out = repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--fail-on",
+            "regression",
+            "--json",
+        ],
+        1,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["regressions"], 1);
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("w.new.balance"));
+}

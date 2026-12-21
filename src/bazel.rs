@@ -7,6 +7,7 @@ type Files = BTreeMap<String, String>;
 #[derive(Default)]
 pub(crate) struct Dependencies {
     pub edges: BTreeMap<String, BTreeMap<String, String>>,
+    pub lemmas: BTreeMap<String, String>,
     pub names: BTreeMap<String, String>,
 }
 
@@ -14,6 +15,7 @@ struct Rule {
     name: String,
     deps: Vec<String>,
     binary: bool,
+    logic: Option<String>,
 }
 
 // Split simple calls into identifiers, delimited strings and punctuation.
@@ -114,8 +116,13 @@ fn rule(source: &str) -> Option<Rule> {
         };
         let mut name = None;
         let mut deps = None;
+        let mut logic = None;
         for arg in parts(args) {
             match arg {
+                ["logic", "=", value @ ..] if logic.is_none() => {
+                    logic = Some(literal(value).map(str::to_owned))
+                }
+                ["logic", ..] => logic = Some(None),
                 ["name", "=", value @ ..] if name.is_none() => name = Some(literal(value)?),
                 ["deps", "=", "[", labels @ .., "]"] if deps.is_none() => {
                     deps = Some(parts(labels).map(literal).collect::<Option<Vec<_>>>()?)
@@ -133,13 +140,17 @@ fn rule(source: &str) -> Option<Rule> {
                 .map(str::to_owned)
                 .collect(),
             binary,
+            logic: logic.flatten(),
         };
         // Proof and execution targets can share src/main.rt. Only accept
         // variants if every binary has exactly the same literal edges.
         if !names.insert(candidate.name.clone()) {
             return None;
         }
-        if let Some(previous) = &rule {
+        if let Some(previous) = &mut rule {
+            if previous.logic != candidate.logic {
+                previous.logic = None
+            }
             if !previous.binary
                 || !binary
                 || previous.deps != candidate.deps
@@ -178,6 +189,69 @@ fn workspace<'a>(files: &Files, dir: &'a str) -> &'a str {
     ""
 }
 
+// Follow a literal Rattle logic dependency to its declared library.
+// Never use a similarly named directory or a library from another workspace.
+fn lemmas(files: &Files, prefix: &str, logic: &str) -> Option<String> {
+    let (package, target) = label(logic)?;
+    let dir = format!("{prefix}{package}/");
+    if workspace(files, &dir) != prefix {
+        return None;
+    }
+    let w = tokens(files.get(&format!("{dir}BUILD.bazel"))?)?;
+    let mut i = 0;
+    let mut library = None;
+    while i < w.len() {
+        let [callee, "(", ..] = &w[i..] else {
+            return None;
+        };
+        let end = next(&w, i + 1);
+        let args = &w[i + 2..end - 1];
+        i = end;
+        if *callee != "rattle_logic"
+            || !parts(args)
+                .any(|a| matches!(a,["name","=",name @ ..] if literal(name)==Some(target)))
+        {
+            continue;
+        }
+        if library.is_some()
+            || ["name", "libraries"]
+                .iter()
+                .any(|key| parts(args).filter(|arg| arg.first() == Some(key)).count() != 1)
+        {
+            return None;
+        }
+        let ["libraries", "=", "{", entries @ .., "}"] =
+            parts(args).find(|a| a.first() == Some(&"libraries"))?
+        else {
+            return None;
+        };
+        for entry in parts(entries) {
+            let [key, ":", value] = entry else {
+                return None;
+            };
+            if literal(&[value])? == "RattleLemmas" {
+                if library.is_some() {
+                    return None;
+                }
+                let (pkg, name) = label(literal(&[key])?)?;
+                let path = format!("{prefix}{pkg}/");
+                if name != "lemmas"
+                    || pkg.rsplit('/').next() != Some("lemmas")
+                    || workspace(files, &path) != prefix
+                {
+                    return None;
+                }
+                library = Some(format!("{path}src/"));
+            }
+        }
+        library.as_ref()?;
+    }
+    let path = library?;
+    files
+        .contains_key(&format!("{path}Lib.antt"))
+        .then_some(path)
+}
+
 pub(crate) fn connections(files: &Files) -> Dependencies {
     let mut packages = BTreeMap::new();
     for (path, source) in files {
@@ -195,6 +269,13 @@ pub(crate) fn connections(files: &Files) -> Dependencies {
     }
     let mut deps = Dependencies::default();
     for (caller, root, prefix) in packages.values() {
+        if let Some(lib) = caller
+            .logic
+            .as_deref()
+            .and_then(|l| lemmas(files, prefix, l))
+        {
+            deps.lemmas.insert(root.clone(), lib);
+        }
         deps.names.insert(
             root.clone(),
             caller.name.split('.').next().unwrap_or_default().to_owned(),

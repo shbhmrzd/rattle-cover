@@ -158,7 +158,19 @@ A supported implication records a normalized premise with actual arguments subst
 
 The `conditions` map on a branch lists each recorded guard per conditional field. Stronger direct evidence takes precedence. Where an existing output selector such as `result ≡ false` partitions returns, only that outcome receives the corresponding consequent. Overlapping selectors stay outside this pass. A guard alone cannot expose an unmentioned sibling.
 
-An unresolved higher-order call can still obscure evidence. For a simple fresh lambda binder the scanner protects the paths referenced by its body without inferring the meaning of the callback. Disjunctions, shadowing and unsupported binders can leave entire subtrees unknown. Predicate expansion is bounded to 12 nested levels and 128 calls per outcome. The [field comparison](guard-coverage.md) measures the effect on the pinned upstream sources.
+An unresolved higher-order call can still obscure evidence. For a simple fresh lambda binder the scanner protects the paths referenced by its body without inferring the meaning of the callback. Disjunctions, shadowing and unsupported binders can leave entire subtrees unknown. The [v0.12 field comparison](guard-coverage.md) measures the effect on the pinned upstream sources.
+
+## Higher-order predicates and lambdas
+
+Run `rattle-cover analyze examples/wallet --specs`. The [contract](../examples/wallet/src/lib.rt) passes `λ after. (after.owner ≡ w.old.owner) × specs.Empty after` and `w.new` to [`Check`](../examples/wallet/specs/Lib.antt). Substituting `w.new` for `after` exposes the owner equality. The call to `Empty` mentions the balance. The limit has no detected reference.
+
+- **Application.** A parameter whose type ends in `Type` can accept a proposition or a predicate. The scanner follows named predicates, partial applications to simple paths, forwarded arguments and lambdas with positional, typed or curried binders. The declaration must actually apply the predicate or require the proposition. A callback used only as a premise gives no guarantee.
+- **Scope.** A lambda keeps the bindings and imports where it was written. A named callback uses its own definition. Shadowed or repeated binders and incompatible arities can block resolution. An unresolved callback protects its captured output paths from omission findings.
+- **Imports.** With `--bazel --specs`, explicit public member re-exports can cross declared modules. Imports need a unique destination. Private imports and cycles cannot supply a public definition. For the upstream `RattleLemmas` library the scanner follows a literal `logic` label and a matching `rattle_logic` library map in the same workspace. It reads regular `Lib.antt`, `Options.antt` and `Results.antt` files under `lemmas/src`. No build rules run.
+- **Cases.** Two complementary equations must select their respective callbacks and pass their own payload for `Ok` and `Err`, or `some` and `none`. The absent case takes a proposition. The resolver follows wrappers such as `OnOk` through their definitions. It records conditions such as `result matches Ok` alongside enclosing premises. It never projects a constructor payload onto the enclosing result. A negated parenthesized premise stays in the displayed guard.
+- **Limits.** The pass allows 16 nested expansion levels and 128 applied calls per outcome. A failed expansion supplies no partial evidence. Another conjunct can still establish a guarantee. Arbitrary pattern matching, computed callbacks and recursive or ambiguous definitions can leave fields unknown. The scanner assumes well-typed input and does no proof checking.
+
+The [v0.13 comparison](callback-coverage.md) separates the public re-export checkpoint from the complete resolver.
 
 ## Local spec helpers
 

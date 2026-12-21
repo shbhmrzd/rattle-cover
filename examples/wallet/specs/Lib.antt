@@ -1,0 +1,8 @@
+from Rattle.wallet.types use Wallet
+from std.Path use ◌≡◌
+
+abbrev pub Check : (Wallet → Type 0) → Wallet → Type 0
+Check predicate wallet = predicate wallet
+
+abbrev pub Empty : Wallet → Type 0
+Empty w = w.balance ≡ 0

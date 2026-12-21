@@ -42,6 +42,7 @@ pub(super) fn implication<'a>(mut w: Words<'a>, env: &Env) -> Option<Guard<'a>> 
                     "λ" | "let" | "where" | "case" | "match" | "if" | "record" | "Σ" | "∀" | "∃"
                 ) || !(ident(t)
                     || t.bytes().all(|c| c.is_ascii_digit())
+                    || (i == 0 && t == "¬" && test.get(1) == Some(&"("))
                     || matches!(
                         t,
                         "." | "(" | ")" | "≡" | "<" | ">" | "≥" | "≤" | "+" | "-" | "^" | "×"
@@ -72,7 +73,11 @@ pub(super) fn implication<'a>(mut w: Words<'a>, env: &Env) -> Option<Guard<'a>> 
         premises.push(test);
         w = outer(&w[at + 1..]);
     }
-    if !grounded || w.is_empty() || w.contains(&"⊎") || w.contains(&"λ") || w.last() == Some(&"×")
+    if !grounded
+        || w.is_empty()
+        || w.contains(&"⊎")
+        || w.first() == Some(&"λ")
+        || w.last() == Some(&"×")
     {
         return None;
     }

@@ -1,5 +1,6 @@
 //! Trace explicit post-state projections through local AnTT predicates.
 //! A whole record passed to an opaque call stays unknown on that subtree.
+mod callback;
 mod guard;
 mod parse;
 
@@ -14,6 +15,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+
+const MAX_DEPTH: usize = 16;
+const MAX_CALLS: usize = 128;
 
 #[derive(Debug, PartialEq, Clone, Serialize)]
 pub struct Predicate {
@@ -45,6 +49,8 @@ struct Definition<'a> {
     accessor: bool,
     captures: Vec<(usize, &'a str)>,
     forward: usize,
+    slots: Vec<Option<usize>>,
+    arms: Option<[parse::Arm<'a>; 2]>,
 }
 
 enum Import<'a> {
@@ -59,6 +65,7 @@ struct Module<'a> {
     children: BTreeSet<&'a str>,
     implicit: BTreeSet<&'a str>,
     ambiguous: BTreeSet<&'a str>,
+    exports: BTreeSet<&'a str>,
 }
 
 struct Scope<'a> {
@@ -108,6 +115,17 @@ impl<'a> Catalog<'a> {
                 catalog.specs.insert(path.clone(), m);
             }
         }
+        for dir in index.dependencies.lemmas.values().collect::<BTreeSet<_>>() {
+            for part in ["Lib", "Options", "Results"] {
+                let path = format!("{dir}{part}.antt");
+                if let Some(m) = sources
+                    .get(&path)
+                    .and_then(|src| parse::parse(&path, src, "", &index.dependencies))
+                {
+                    catalog.specs.insert(path, m);
+                }
+            }
+        }
         if catalog.specs.is_empty() {
             return catalog;
         }
@@ -141,8 +159,23 @@ impl<'a> Catalog<'a> {
     }
 
     fn definition(&self, path: &str, name: &str) -> Option<&Definition<'a>> {
-        let (dir, tail) = path.rsplit_once("specs/")?;
-        let mut parent = format!("{dir}specs/Lib.antt");
+        self.exported(path, name, 0)
+    }
+
+    // Every hop must be an unambiguous public member in the declared
+    // module tree. Cycles and private imports cannot grant visibility.
+    fn exported(&self, path: &str, name: &str, depth: usize) -> Option<&Definition<'a>> {
+        if depth >= 12 {
+            return None;
+        }
+        let (dir, tail) = path
+            .rsplit_once("lemmas/src/")
+            .map(|(p, t)| (format!("{p}lemmas/src/"), t))
+            .or_else(|| {
+                path.rsplit_once("specs/")
+                    .map(|(p, t)| (format!("{p}specs/"), t))
+            })?;
+        let mut parent = format!("{dir}Lib.antt");
         if tail != "Lib.antt" {
             for part in tail.strip_suffix(".antt")?.split('/') {
                 if !self.specs.get(&parent)?.children.contains(part) {
@@ -152,8 +185,15 @@ impl<'a> Catalog<'a> {
             }
         }
         let m = self.specs.get(path)?;
-        if m.imports.contains_key(name) {
-            return None;
+        if let Some(link) = m.imports.get(name) {
+            if !m.exports.contains(name) || m.defs.contains_key(name) || m.ambiguous.contains(name)
+            {
+                return None;
+            }
+            let Import::Member(target, decl) = link.as_ref()? else {
+                return None;
+            };
+            return self.exported(target, decl, depth + 1);
         }
         m.defs.get(name)
     }
@@ -218,9 +258,9 @@ impl<'a> Catalog<'a> {
     }
 
     pub fn refine(&self, file: &str, params: Words, clauses: &[(usize, Words)], f: &mut Function) {
-        let Some(scope) = self.scopes.get(file) else {
+        if !self.scopes.contains_key(file) {
             return;
-        };
+        }
         if !f.specs.is_empty()
             || !f
                 .branches
@@ -244,7 +284,7 @@ impl<'a> Catalog<'a> {
             .collect();
         let mut used = BTreeMap::new();
         for branch in &mut f.branches {
-            let Some(expansion) = self.branch(scope, &inputs, clauses, selectors.first(), branch)
+            let Some(expansion) = self.branch(file, &inputs, clauses, selectors.first(), branch)
             else {
                 continue;
             };
@@ -277,12 +317,19 @@ impl<'a> Catalog<'a> {
 
     fn branch(
         &self,
-        scope: &Scope,
+        file: &str,
         inputs: &Env,
         clauses: &[(usize, Words)],
         selector: Option<&String>,
         branch: &crate::Branch,
     ) -> Option<Expansion> {
+        let caller = Frame {
+            direct: true,
+            def: None,
+            file,
+            env: inputs.clone(),
+            forwarded: &[],
+        };
         let mut expansion = Expansion::default();
         let mut untouched = vec![];
         let mut roots = BTreeSet::new();
@@ -310,10 +357,17 @@ impl<'a> Catalog<'a> {
                     body = test.conclusion;
                 }
                 for term in conjuncts(body) {
-                    let Some((def, args)) = self
-                        .direct(scope, term)
-                        .and_then(|(d, w)| Some((d, arguments(w, None, &branch.fields)?)))
-                    else {
+                    // Stage each conjunct independently. An exhausted or
+                    // cyclic call must yield no partial evidence and must
+                    // not erase the evidence of another conjunct.
+                    let mut local = Expansion {
+                        under: expansion.under.clone(),
+                        calls: expansion.calls,
+                        ..Expansion::default()
+                    };
+                    let Some((def, args)) = self.resolve(&caller, term).and_then(|(d, w)| {
+                        Some((d, self.bind(&caller, d, w, &mut local, &branch.fields)?))
+                    }) else {
                         untouched.push(term);
                         continue;
                     };
@@ -331,7 +385,11 @@ impl<'a> Catalog<'a> {
                                     .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, path))
                         })
                         .collect();
-                    if def.accessor || candidates.is_empty() || args.len() != def.arity() {
+                    let captures = args.iter().any(|a| a.starts_with("#fn:"));
+                    if def.accessor
+                        || (candidates.is_empty() && !captures)
+                        || args.len() != def.arity()
+                    {
                         untouched.push(term);
                         continue;
                     }
@@ -340,7 +398,22 @@ impl<'a> Catalog<'a> {
                     if args.iter().any(|a| a == "#opaque") {
                         untouched.push(term);
                     }
-                    self.expand(def, &args, &mut expansion, &branch.fields, 0)?;
+                    let mut captured = BTreeSet::new();
+                    if captures {
+                        local.protect_captures(&branch.fields, &mut captured, &args);
+                        if captured.is_empty() && candidates.is_empty() {
+                            untouched.push(term);
+                            continue;
+                        }
+                    }
+                    let success = self.expand(def, &args, &mut local, &branch.fields, 0);
+                    expansion.calls = local.calls;
+                    if success.is_none() {
+                        untouched.push(term);
+                        continue;
+                    }
+                    expansion.merge(local);
+                    roots.extend(captured);
                     roots.extend(candidates.into_iter().cloned());
                 }
                 expansion.under.clear();
@@ -438,11 +511,40 @@ impl<'a> Catalog<'a> {
         fields: &Fields,
         depth: usize,
     ) -> Option<()> {
-        if depth >= 12 || out.calls >= 128 || args.len() != def.arity() {
+        if depth >= MAX_DEPTH || out.calls >= MAX_CALLS || args.len() != def.arity() {
             return None;
+        }
+        for (index, value) in args.iter().enumerate() {
+            if let Some(f) = out.callback(value) {
+                if def.slots.get(index) != Some(&Some(f.arity())) {
+                    return None;
+                }
+            }
         }
         out.calls += 1;
         out.note(&def.origin);
+        if let Some(arms) = &def.arms {
+            out.read(args[0].clone(), Evidence::Unknown);
+            if args[0].starts_with('#') {
+                return Some(());
+            }
+            for arm in arms {
+                let actual = &args[arm.index];
+                if let Some(callback) = out.callback(actual) {
+                    out.under.push(format!("{} matches {}", args[0], arm.tag));
+                    let payload = if arm.payload {
+                        vec!["#payload".to_owned()]
+                    } else {
+                        vec![]
+                    };
+                    self.invoke(&callback, &payload, out, fields, depth + 1)?;
+                    out.under.pop();
+                } else {
+                    out.read(actual.clone(), Evidence::Unknown);
+                }
+            }
+            return Some(());
+        }
         let env: Env = def
             .params
             .iter()
@@ -450,7 +552,9 @@ impl<'a> Catalog<'a> {
             .zip(args.iter().map(String::as_str))
             .collect();
         let frame = Frame {
-            def,
+            direct: false,
+            def: Some(def),
+            file: &def.origin.path,
             env,
             forwarded: &args[def.params.len()..],
         };
@@ -474,14 +578,12 @@ impl<'a> Catalog<'a> {
         fields: &Fields,
         depth: usize,
     ) -> Option<()> {
-        let def = frame.def;
-        let src = &def.origin;
         let env = &frame.env;
         term.first()?;
-        if depth >= 12 {
+        if depth >= MAX_DEPTH {
             return None;
         }
-        if def.forward == 0 && term.contains(&"→") {
+        if frame.forwarded.is_empty() && term.contains(&"→") {
             if let Some(test) = guard::implication(term, env) {
                 for premise in test.premises {
                     // A test of a field is not evidence for the conclusion.
@@ -496,25 +598,28 @@ impl<'a> Catalog<'a> {
                 return Some(());
             }
         }
-        if let Some((inner, tail)) = self.nested(src, env, term).filter(|(d, _)| !d.accessor) {
-            if let Some(mut actual) = arguments(tail, Some(env), fields) {
-                let common = if inner.origin.path == src.path {
-                    def.captures
-                        .iter()
-                        .zip(&inner.captures)
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                } else {
-                    0
-                };
-                let mut full: Vec<_> = def.params[..common]
-                    .iter()
-                    .map(|k| env[k].to_owned())
-                    .collect();
+        if let Some(callback) = env.get(term[0]).and_then(|v| out.callback(v)) {
+            if let Some(mut args) = arguments(&term[1..], Some(env), fields) {
+                args.extend_from_slice(frame.forwarded);
+                if args.len() == callback.arity() {
+                    return self.invoke(&callback, &args, out, fields, depth + 1);
+                }
+            }
+            out.protect(term, env);
+            for p in frame.forwarded {
+                out.read(p.clone(), Evidence::Unknown);
+            }
+            return Some(());
+        }
+        if let Some((inner, tail)) = self.resolve(frame, term).filter(|(d, _)| !d.accessor) {
+            if let Some(mut actual) = self.bind(frame, inner, tail, out, fields) {
+                let common = frame.common(inner);
+                let mut full = frame.prefix(inner);
                 full.append(&mut actual);
                 full.extend_from_slice(frame.forwarded);
                 if full.len() == inner.arity() {
                     self.protect_implicit(frame, tail, out);
+                    out.protect_captures(fields, &mut BTreeSet::new(), &full);
                     // A projected leaf is visibly read at this call site,
                     // even when its callee uses the value only under a guard.
                     // Passing a record does not read all its descendants.
@@ -570,9 +675,10 @@ impl<'a> Catalog<'a> {
     fn protect_implicit(&self, frame: &Frame, w: Words, out: &mut Expansion) {
         // A bare local name may close over any module parameter, including
         // private helpers and equations we cannot parse.
-        let m = &self.specs[&frame.def.origin.path];
+        let Some(def) = frame.def else { return };
+        let m = &self.specs[&def.origin.path];
         if w.iter().any(|t| m.implicit.contains(t)) {
-            for (_, name) in &frame.def.captures {
+            for (_, name) in &def.captures {
                 out.read(frame.env[name].to_owned(), Evidence::Unknown);
             }
         }
@@ -594,9 +700,7 @@ impl<'a> Catalog<'a> {
         } else {
             (w, &w[w.len()..])
         };
-        let (selector, rest) = self
-            .nested(&frame.def.origin, env, call)
-            .filter(|(d, _)| d.accessor)?;
+        let (selector, rest) = self.resolve(frame, call).filter(|(d, _)| d.accessor)?;
         let arg = outer(rest);
         let (actual, n) = path(arg, Some(env))?;
         if n != arg.len() {
@@ -617,7 +721,9 @@ impl<'a> Catalog<'a> {
 }
 
 struct Frame<'a> {
-    def: &'a Definition<'a>,
+    direct: bool,
+    def: Option<&'a Definition<'a>>,
+    file: &'a str,
     env: Env<'a>,
     forwarded: &'a [String],
 }
@@ -735,6 +841,7 @@ fn arguments(mut w: Words, env: Option<&Env>, fields: &Fields) -> Option<Vec<Str
 
 #[derive(Default)]
 struct Expansion {
+    callbacks: Vec<std::rc::Rc<callback::Closure>>,
     under: Vec<String>,
     copies: crate::implication::Conditions,
     conditions: crate::implication::Conditions,
@@ -744,6 +851,20 @@ struct Expansion {
 }
 
 impl Expansion {
+    fn merge(&mut self, other: Self) {
+        self.used.extend(other.used);
+        for (path, value) in other.reads {
+            let label = self.reads.entry(path).or_insert(Evidence::Unmentioned);
+            *label = (*label).max(value);
+        }
+        for (path, guards) in other.conditions {
+            self.conditions.entry(path).or_default().extend(guards);
+        }
+        for (path, guards) in other.copies {
+            self.copies.entry(path).or_default().extend(guards);
+        }
+    }
+
     fn note(&mut self, src: &Predicate) {
         self.used
             .entry((src.path.clone(), src.name.clone()))
@@ -834,6 +955,19 @@ impl Expansion {
     fn inspect(&mut self, w: Words, env: &Env, fields: &Fields) -> Option<()> {
         // Unsupported binders, disjunctions and implications must not
         // manufacture unconditional evidence.
+        // The left side of an equality is still a reference even when
+        // the right side selects among several alternatives.
+        if let Some(at) = find_top(w, "≡") {
+            if w.get(at + 1) == Some(&"elim") {
+                if let Some((p, n)) = path(&w[..at], Some(env)) {
+                    if n == at {
+                        self.read(p, Evidence::Mentioned);
+                        self.protect(&w[at + 1..], env);
+                        return Some(());
+                    }
+                }
+            }
+        }
         let opaque = w.iter().any(|t| {
             matches!(
                 *t,
@@ -842,6 +976,7 @@ impl Expansion {
                     | "where"
                     | "record"
                     | "match"
+                    | "elim"
                     | "¬"
                     | "="
                     | "if"

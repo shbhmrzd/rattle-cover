@@ -21,7 +21,11 @@ impl Scope {
             || self.bazel && metadata(path)
             || self.specs
                 && path.extension().is_some_and(|ext| ext == "antt")
-                && path.ancestors().any(|dir| dir.ends_with("specs"))
+                && (path.ancestors().any(|dir| dir.ends_with("specs"))
+                    || self.bazel
+                        && ["Lib.antt", "Results.antt", "Options.antt"]
+                            .iter()
+                            .any(|file| path.ends_with(Path::new("lemmas/src").join(file))))
     }
 }
 
