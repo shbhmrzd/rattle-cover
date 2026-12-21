@@ -16,7 +16,7 @@ fn lambda<'a>(w: Words<'a>) -> Option<(Words<'a>, Words<'a>)> {
     (dot > 0 && !body.is_empty()).then_some((&rest[..dot], body))
 }
 
-fn parameter<'a>(p: Words<'a>) -> Option<&'a str> {
+pub(crate) fn parameter<'a>(p: Words<'a>) -> Option<&'a str> {
     match p {
         [name, ":", ..] | ["mut", name, ":", ..] => Some(name),
         [.., "self"] => Some("self"),
@@ -97,6 +97,7 @@ pub(crate) fn parse<'a>(spec: Words<'a>, params: Words<'a>) -> Option<Vec<Triple
 
 pub(crate) fn outcomes(
     keys: &[String],
+    params: Words,
     clauses: &[(usize, Words)],
     triples: &[(usize, Triple)],
     line: usize,
@@ -110,7 +111,7 @@ pub(crate) fn outcomes(
                 }
             }
         }
-        evaluate(keys, post, at)
+        evaluate(keys, params, post, at)
     };
     let branches = if triples.is_empty() {
         analyze_post(clauses, line)

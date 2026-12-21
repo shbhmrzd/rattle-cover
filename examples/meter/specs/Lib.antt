@@ -1,0 +1,5 @@
+from Prim.Native.Nat use ℕ
+from Rattle.meter.types use Sample, make
+
+pub units : Sample → ℕ
+units (make _ n) = n

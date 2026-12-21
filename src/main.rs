@@ -8,13 +8,15 @@ use rattle_cover::{
 use serde::Serialize;
 use std::{env, path::PathBuf, process::ExitCode};
 
-const HELP: &str = "rattle-cover analyze [PATH] [--bazel] [--json | --gaps-only] [--triage]
+const HELP: &str =
+    "rattle-cover analyze [PATH] [--bazel] [--specs] [--json | --gaps-only] [--triage]
     [--fail-on-gap | --fail-on-priority]
-rattle-cover diff [--git] BEFORE AFTER [--bazel] [--json | --markdown] [--fail-on POLICY]
+rattle-cover diff [--git] BEFORE AFTER [--bazel] [--specs] [--json | --markdown] [--fail-on POLICY]
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
 --bazel resolves local dependencies from literal BUILD.bazel rules.
+--specs reads matching specs/Lib.antt helpers under the supplied directory.
 PATH defaults to the current directory. No compiler or network required.
 --triage ranks gaps and explains review cases. Add --json to see every row.
 --fail-on-priority enables triage and exits 1 for priority gaps only.
@@ -195,6 +197,12 @@ fn render(report: &Report, gaps_only: bool) {
             if !f.specs.is_empty() {
                 println!("  Spec: {}", f.specs.join(", "));
             }
+            if let Some(helper) = &f.spec_helper {
+                println!(
+                    "  specs.{} (specs/Lib.antt, line {})",
+                    helper.name, helper.line
+                );
+            }
             for member in &f.trait_members {
                 println!("  Returned trait member: {member}");
             }
@@ -215,6 +223,11 @@ fn render(report: &Report, gaps_only: bool) {
                 println!("  {} (line {})", branch.condition, branch.line);
                 for (field, status) in &branch.fields {
                     println!("    {field:<14} {}", status.label());
+                    if let Some(guards) = branch.conditions.get(field) {
+                        for guard in guards {
+                            println!("      when {guard}");
+                        }
+                    }
                 }
             }
         }
@@ -247,7 +260,7 @@ fn run() -> Result<u8, String> {
     let mut triage = false;
     let mut fail_priority = false;
     let mut gaps_only = false;
-    let mut bazel = false;
+    let mut scope = inputs::Scope::default();
     match args.next().as_deref() {
         Some("analyze") => (),
         Some("diff") => return compare::run(args),
@@ -263,7 +276,8 @@ fn run() -> Result<u8, String> {
     }
     for arg in args {
         match arg.as_str() {
-            "--bazel" => bazel = true,
+            "--bazel" => scope.bazel = true,
+            "--specs" => scope.specs = true,
             "--json" => json = true,
             "--gaps-only" => gaps_only = true,
             "--fail-on-gap" => fail = true,
@@ -290,7 +304,7 @@ fn run() -> Result<u8, String> {
         return Err("choose either --fail-on-gap or --fail-on-priority".into());
     }
     let root = path.unwrap_or_else(|| PathBuf::from("."));
-    let paths = inputs::scan(&root, bazel)?;
+    let paths = inputs::scan(&root, scope)?;
     if paths.is_empty() {
         return Err(format!("no .rt files in {}", root.display()));
     }

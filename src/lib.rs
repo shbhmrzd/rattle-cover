@@ -2,6 +2,8 @@
 mod bazel;
 pub mod diff;
 mod evidence;
+mod helpers;
+mod implication;
 mod lexer;
 mod modules;
 pub mod review;
@@ -9,6 +11,7 @@ mod shapes;
 mod spec;
 pub mod triage;
 use evidence::{inspect, projection, references};
+pub use helpers::Helper;
 use modules::Index;
 use serde::Serialize;
 use shapes::{binder, type_end, Owner};
@@ -60,6 +63,8 @@ pub struct Function {
     pub trait_members: BTreeSet<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_helper: Option<Helper>,
     #[serde(skip)]
     definitions: BTreeMap<String, Arc<str>>,
     #[serde(skip)]
@@ -75,6 +80,9 @@ pub struct Branch {
     pub condition: String,
     pub line: usize,
     pub fields: BTreeMap<String, Evidence>,
+    /// Input guards supporting conditional references, grouped by field.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditions: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -82,6 +90,7 @@ pub struct Branch {
 pub enum Evidence {
     Unmentioned,
     Unknown,
+    Conditional,
     Mentioned,
     Equality,
     Preserved,
@@ -93,6 +102,7 @@ impl Evidence {
         match self {
             Self::Unmentioned => "unmentioned",
             Self::Unknown => "unknown",
+            Self::Conditional => "conditional",
             Self::Mentioned => "mentioned",
             Self::Equality => "equality",
             Self::Preserved => "preserved",
@@ -156,16 +166,25 @@ fn uncertain(fields: &mut Fields) {
     }
 }
 
-fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Branch> {
+fn evaluate(
+    keys: &[String],
+    params: Words,
+    clauses: &[(usize, Words)],
+    line: usize,
+) -> Vec<Branch> {
     let mut base: Fields = keys
         .iter()
         .cloned()
         .map(|k| (k, Evidence::Unmentioned))
         .collect();
+    let mut conditions = implication::Conditions::new();
     let mut guards: BTreeMap<String, Branch> = BTreeMap::new();
     let mut selectors = BTreeSet::new();
     for &(at, clause) in clauses {
         let clause = outer(clause);
+        if implication::inspect(&mut base, &mut conditions, params, clause) {
+            continue;
+        }
         let Some(pos) = find_top(clause, "→") else {
             inspect(&mut base, clause);
             continue;
@@ -190,6 +209,7 @@ fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Bra
         let condition = format!("{key} ≡ {v}");
         let branch = guards.entry(condition.clone()).or_insert_with(|| Branch {
             condition,
+            conditions: BTreeMap::new(),
             line: at,
             fields: base
                 .keys()
@@ -199,11 +219,13 @@ fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Bra
         record(&mut branch.fields, &key, Evidence::Selector);
         inspect(&mut branch.fields, &clause[pos + 1..]);
     }
+    conditions.retain(|k, _| base[k] == Evidence::Conditional);
     if guards.is_empty() {
         return vec![Branch {
             condition: "all returns".into(),
             line,
             fields: base,
+            conditions,
         }];
     }
     // Overlapping guards on different selectors cannot be treated as
@@ -214,6 +236,9 @@ fn evaluate(keys: &[String], clauses: &[(usize, Words)], line: usize) -> Vec<Bra
     for branch in guards.values_mut() {
         for (k, v) in &base {
             record(&mut branch.fields, k, *v);
+            if branch.fields[k] == Evidence::Conditional {
+                branch.conditions.insert(k.clone(), conditions[k].clone());
+            }
         }
     }
     guards.into_values().collect()
@@ -366,7 +391,8 @@ fn parse_fn<'a>(
             .push(skip("no supported result or mutable parameter"));
         return Ok(i);
     }
-    let Ok((branches, trait_members)) = spec::outcomes(&outputs.keys, &clauses, &triples, line)
+    let Ok((branches, trait_members)) =
+        spec::outcomes(&outputs.keys, params, &clauses, &triples, line)
     else {
         review
             .skipped
@@ -379,6 +405,7 @@ fn parse_fn<'a>(
     let post = !clauses.is_empty() || triples.iter().any(|(_, t)| t.post.is_some());
     let hints = triage::Hints::collect(&outputs.keys, post, &w[i..end], &tokens.lines[i..end]);
     let mut function = Function {
+        spec_helper: None,
         hints,
         contract,
         name,
@@ -390,6 +417,7 @@ fn parse_fn<'a>(
         abstract_outputs: outputs.abstract_outputs,
         definitions: outputs.definitions,
     };
+    records.apply_helper(file, ret, &clauses, &mut function);
     local.inspect(
         &mut function,
         params,
@@ -458,7 +486,8 @@ fn scan<'a>(
 }
 
 /// Review a snapshot. Keys are slash-separated relative source paths.
-/// Only modules connected by declarations can share types.
+/// Only modules connected by declarations can share types. An explicitly
+/// supplied specs/Lib.antt is paired only with its sibling src/lib.rt.
 pub fn analyze_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
@@ -478,7 +507,17 @@ fn analyze_snapshot(
     deps: bazel::Dependencies,
 ) -> Result<BTreeMap<String, Review>, String> {
     let mut tokens = BTreeMap::new();
+    let mut helpers = BTreeMap::new();
     for (file, src) in sources {
+        if let Some(root) = file.strip_suffix("specs/Lib.antt") {
+            if root.is_empty() || root.ends_with('/') {
+                let entry = format!("{root}src/lib.rt");
+                if sources.contains_key(&entry) {
+                    helpers.insert(entry, helpers::parse(src));
+                }
+                continue;
+            }
+        }
         if matches!(
             file.rsplit('/').next(),
             Some("BUILD.bazel" | "MODULE.bazel")
@@ -494,7 +533,8 @@ fn analyze_snapshot(
         .iter()
         .map(|(k, t)| (k.clone(), t.words.as_slice()))
         .collect();
-    let index = Index::build(&words, deps);
+    let mut index = Index::build(&words, deps);
+    index.helpers = helpers;
     tokens
         .iter()
         .map(|(file, t)| {

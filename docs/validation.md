@@ -8,7 +8,10 @@ cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
   --rev 0aed6a2413927218622068d2db5399bb7e7c379b --root target/baseline rattle-cover
 cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
   --rev 33bc0e8c92a2e3b4aea0e7dca80c62d452342e40 --root target/v04 rattle-cover
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev 4f03202f8a573e6b6d9697e66793ab3beb5d651a --root target/v07 rattle-cover
 python3 scripts/check_upstream.py ../rattle/rattle/tests \
+  --v07 target/v07/bin/rattle-cover --with-specs \
   --baseline target/baseline/bin/rattle-cover --v04 target/v04/bin/rattle-cover \
   --report target/coverage.md --abstract-report target/abstract-coverage.md --with-modules
 cmp docs/coverage.md target/coverage.md
@@ -28,6 +31,17 @@ The script selects files ending in `src/lib.rt` under `programs/` and `prover/` 
 | [quiet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `result` inside a delegated spec |
 | [greet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `io.new` for the final log |
 
+## Rechecking the ten unknowns
+
+Use the v0.7 binary installed above and the pinned upstream checkout. For this comparison alone, the v0.3 and v0.4 builds can be omitted.
+
+```sh
+python3 scripts/check_upstream.py ../rattle/rattle/tests \
+  --v07 target/v07/bin/rattle-cover --with-specs
+```
+
+The first pass matches the ten unknown pairs on identical source bytes. It verifies each field, the guard counts, and the full raw report outside the eight expected changes. Historical reports use the older binary so the original measurements stay reproducible. The second pass adds only `prover/derives/rings/specs/Lib.antt` to a temporary snapshot. It checks both field labels in `bud`, the helper location, the absence of changes to other functions and the forward and reverse diffs for one candidate clause. See the [per-field results](unknowns.md).
+
 ## Rechecking the eight review cases
 
 Build the current release binary and use the same pinned upstream tests as above. The historical binary fixes the review set before the new assessments are checked.
@@ -41,7 +55,7 @@ python3 scripts/check_upstream.py ../rattle/rattle/tests \
 cmp docs/triage.md target/triage.md
 ```
 
-The script compares raw reports and checks every original triage row, including paths, fields, reasons and tiers. It checks all [eight assessments](review.md), inserts the three new suggestions into separate temporary copies, verifies the exact evidence changes and reverses the diff. It also rechecks the original three preservation candidates independently. The script never compiles Rattle or runs a proof.
+The script accounts for the eight changed unknown labels and checks every original triage row, including paths, fields, reasons and tiers. It checks all [eight assessments](review.md), inserts the three new suggestions into separate temporary copies, verifies the exact evidence changes and reverses the diff. It also rechecks the original three preservation candidates independently. The script never compiles Rattle or runs a proof.
 
 ## Reviewing omissions
 
@@ -90,7 +104,7 @@ The [42-entry report](abstract-coverage.md) comes from the intersection of the v
 
 This gives **40/42 analyzed (95.2%)** and **38/42 with a reference or omission (90.5%)**. The 40 include 19 `impl Trait` results, eight `Model` and five `Owns` uses, three specification forms, three standard library wrappers, a mutable trait object and an IO contract. A missing reference can be intentional. In particular, the scanner cannot infer the behavior of a returned closure or iterator.
 
-- [Point::by_triple and Point::by_rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L21) relate the entire returned point to a quantified variable. The scanner reads both postconditions and reports `result.x` as unknown.
+- [Point::by_triple and Point::by_rule](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/clause_names/src/lib.rt#L21) relate the entire returned point to a quantified variable. v0.5 left both `result.x` fields unknown. v0.8 recognizes the quantified equalities.
 - [ticket](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/destructors/layers/mid/src/lib.rt#L10) imports `low::Ticket`. [of_another_crate](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/prover/imported_variants/src/lib.rt#L21) imports `spec_names::Shape`. The sample supplies no dependency mapping between crates. Guessing by a shared type name could assign an unrelated layout.
 
 On the same 86 files v0.5 analyzed **276 functions**. These comprise the original 220, the 40 targeted functions and 16 other signatures first encountered in v0.4. The 52 skips consist of 49 signatures with no supported output, one raw memory contract and the two unresolved imports. There were 323 field/outcome pairs, including 131 unmentioned and 10 unknown. All eight controlled omissions produced the expected regressions and identical copies produced no findings.
@@ -135,7 +149,7 @@ The script keeps the same 86 source files, adds the original `BUILD.bazel` files
 - `ticket` returns `low::Ticket`, a tuple struct. The scanner finds `result.field-0` unmentioned.
 - `of_another_crate` returns `spec_names::Shape`. The contract equates the whole enum value to a constructor. Its variant payloads remain outside the analysis.
 
-These results need the build metadata and leave the historical [42-signature report](abstract-coverage.md) unchanged. The two previously unknown quantified postconditions remain unknown.
+These results need the build metadata and leave the historical [42-signature report](abstract-coverage.md) unchanged. The two quantified postconditions are resolved independently by v0.8, even without the build files.
 
 ## Cross-file check
 

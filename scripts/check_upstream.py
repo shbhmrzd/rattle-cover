@@ -1,6 +1,7 @@
 """Repeat the source-only compatibility check with a local copy of rattle/tests."""
 
 import argparse
+from copy import deepcopy
 from collections import Counter
 import re
 import json
@@ -236,14 +237,88 @@ def try_clauses(base, repaired, suggestions):
         file.write_text("".join(lines), encoding="utf-8")
 
 
+def check_unknowns(old, scan, base):
+    """Match the original ten keys and allow only the eight specified label changes."""
+    expected = {
+        ("programs/levels/block/src/lib.rt", "keep", "result"): "mentioned",
+        ("programs/orders/sorted/src/lib.rt", "Pair::new", "result.high"): "conditional",
+        ("programs/orders/sorted/src/lib.rt", "Pair::new", "result.low"): "conditional",
+        ("programs/quadratic/roots/src/lib.rt", "exponent", "result"): "conditional",
+        ("programs/queue/tree/src/lib.rt", "visit", "tree.new"): "conditional",
+        ("prover/clause_names/src/lib.rt", "Point::later", "result.x"): "equality",
+        ("prover/clause_names/src/lib.rt", "Point::by_triple", "result.x"): "equality",
+        ("prover/clause_names/src/lib.rt", "Point::by_rule", "result.x"): "equality",
+        ("prover/derives/rings/src/lib.rt", "bud", "result.children"): "unknown",
+        ("prover/derives/rings/src/lib.rt", "bud", "result.value"): "unknown",
+    }
+    baseline, _ = signature_sets(old, base)
+    check = deepcopy(scan)
+    current, _ = signature_sets(check, base)
+    for key, fn in baseline.items():
+        for i, branch in enumerate(fn["branches"]):
+            for field, label in branch["fields"].items():
+                if label != "unknown":
+                    continue
+                target = current[key]["branches"][i]
+                wanted = expected.pop((key[0], key[2], field))
+                if target["fields"][field] != wanted or branch["condition"] != "all returns":
+                    raise SystemExit(f"Unexpected evidence for {key} {field}: {target}")
+                if wanted == "conditional":
+                    guards = target["conditions"].pop(field)
+                    if len(set(guards)) != (2 if key[2] == "Pair::new" else 1):
+                        raise SystemExit(f"Lost a guard for {key} {field}")
+                    if not target["conditions"]:
+                        del target["conditions"]
+                target["fields"][field] = label
+    if (expected or old["summary"]["unknown"] != 10
+            or scan["summary"] != dict(old["summary"], unknown=2, unknown_only_functions=1)):
+        raise SystemExit("Expected exactly eight of ten unknowns resolved on identical sources")
+    check["summary"] = old["summary"]
+    if check != old:
+        raise SystemExit("Unexpected changes outside the eight matched fields")
+
+
+def check_specs(report, tests, base, temp, scan):
+    """Hold the sources fixed, add one real helper, then try one direct equality."""
+    root = temp / "specs"
+    shutil.copytree(base, root)
+    helper = Path("prover/derives/rings/specs/Lib.antt")
+    if (tests / helper).is_symlink() or not (tests / helper).is_file():
+        raise SystemExit(f"Missing upstream spec file at {tests / helper}")
+    (root / helper).parent.mkdir(parents=True)
+    shutil.copyfile(tests / helper, root / helper)
+    linked = report("analyze", root, "--specs")
+    before, skipped = signature_sets(scan, base)
+    after, excluded = signature_sets(linked, root)
+    key = ("prover/derives/rings/src/lib.rt", 12, "bud")
+    changed = {k for k in before if before[k] != after.get(k)}
+    if (changed != {key} or before.keys() != after.keys() or skipped != excluded
+            or after[key]["branches"][0]["fields"] != {
+                "result.children": "mentioned", "result.value": "unmentioned"}
+            or after[key]["spec_helper"] != {"name": "count", "line": 11}
+            or linked["summary"] != dict(scan["summary"], unknown=0, unknown_only_functions=0, gaps=132)):
+        raise SystemExit("Expected only the two bud labels to change with the helper")
+    fixed = temp / "specs_with_clause"
+    try_clauses(root, fixed, [{"path": key[0], "declaration_line": key[1],
+                               "suggestion": "ensures { result.value ≡ value }"}])
+    for a, b, level, code in ((root, fixed, "improvement", 0), (fixed, root, "regression", 1)):
+        changes = report("diff", a, b, "--specs", "--fail-on", "regression", expected=code)
+        actual = [(r["path"], r["function"], r["field"], r["level"]) for r in changes["findings"]]
+        if actual != [(key[0], key[2], "result.value", level)]:
+            raise SystemExit(f"Unexpected spec-aware changes: {actual}")
+    print("One extra Lib.antt resolved both bud fields. 0 unknown, 132 gaps. "
+          "The direct value clause and its removal changed only result.value.")
+
+
 def check_review(report, base, temp, v06):
     """Freeze the v0.6 review cohort and check edits in both directions."""
     old = json.loads(subprocess.check_output([v06, "analyze", base, "--triage", "--json"]))
     current = report("analyze", base, "--triage")
     triage = current.pop("triage")
     baseline = old.pop("triage")
-    if current != old or baseline["review"] != 8 or "review_summary" in baseline:
-        raise SystemExit("Expected unchanged v0.6 evidence and exactly eight original review rows")
+    check_unknowns(old, current, base)
+    if baseline["review"] != 8 or "review_summary" in baseline:
+        raise SystemExit("Expected exactly eight original v0.6 review rows")
     # Preserve the original fields, reasons, tiers and suggestions on all 131 rows.
     def original(row):
         row = dict(row)
@@ -378,6 +453,9 @@ def run():
     parser.add_argument("--triage-report", type=Path, help="Check and list all 131 ranked omissions")
     parser.add_argument("--v05", help="Compare the complete raw report to this v0.5 executable")
     parser.add_argument("--v06", help="Check the eight review cases against a v0.6 executable")
+    parser.add_argument("--v07", help="Check every v0.7 unknown and unchanged field on identical sources")
+    parser.add_argument("--with-specs", action="store_true",
+                        help="Read the pinned rings helper separately from the source-only comparison")
     parser.add_argument("--with-bazel", action="store_true",
                         help="Check the two remaining imports using the four original BUILD.bazel files")
     parser.add_argument("--with-modules", action="store_true",
@@ -385,8 +463,8 @@ def run():
     args = parser.parse_args()
     if (args.report or args.v04) and not args.baseline:
         parser.error("--report and --v04 need --baseline")
-    if args.abstract_report and not args.v04:
-        parser.error("--abstract-report needs --baseline and --v04")
+    if args.abstract_report and not (args.v04 and (args.v05 or args.v07)):
+        parser.error("--abstract-report needs --baseline, --v04 and a historical --v05 or --v07 binary")
     if args.report and not args.v04:
         parser.error("--report reproduces the historical table and needs --v04")
 
@@ -408,19 +486,23 @@ def run():
                     (dest / relative).write_bytes(src.read_bytes())
         scan = report("analyze", base)
         print(len(scan["files"]), "files", scan["summary"])
+        historical = None
+        for version, binary in (("v0.5", args.v05), ("v0.7", args.v07)):
+            if binary:
+                historical = json.loads(subprocess.check_output([binary, "analyze", base, "--json"]))
+                check_unknowns(historical, scan, base)
+                print(f"Matched {version}. Eight of ten unknowns resolved, all other evidence unchanged.")
+        if args.with_specs:
+            check_specs(report, args.tests, base, Path(temp), scan)
         if args.baseline:
             old = json.loads(subprocess.check_output([args.baseline, "analyze", base, "--json"]))
             if args.v04:
                 v04 = json.loads(subprocess.check_output([args.v04, "analyze", base, "--json"]))
                 compare(old, v04, base, args.report)
-                compare_abstract(old, v04, scan, base, args.abstract_report)
+                if historical is not None:
+                    compare_abstract(old, v04, historical, base, args.abstract_report)
             else:
                 compare(old, scan, base, None)
-        if args.v05:
-            v05 = json.loads(subprocess.check_output([args.v05, "analyze", base, "--json"]))
-            if scan != v05:
-                raise SystemExit("Raw report differs from v0.5")
-            print("Full raw report matches v0.5.")
         if args.triage_report:
             check_triage(report, scan, base, Path(temp), args.triage_report)
         if args.v06:

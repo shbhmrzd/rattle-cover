@@ -54,6 +54,7 @@ impl Module<'_> {
 
 #[derive(Default)]
 pub(crate) struct Index<'a> {
+    pub helpers: BTreeMap<String, crate::helpers::Table>,
     modules: BTreeMap<String, Module<'a>>,
     dependencies: crate::bazel::Dependencies,
     parents: BTreeMap<String, Option<String>>,

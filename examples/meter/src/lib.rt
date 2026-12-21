@@ -1,0 +1,11 @@
+// The specification counts units but says nothing about the reading.
+pub struct Sample {
+    pub reading: u8,
+    pub units: u8,
+}
+
+pub fn single(reading: u8) -> Sample
+    ensures { specs.units result ≡ 1 }
+{
+    Sample { reading, units: 1 }
+}
