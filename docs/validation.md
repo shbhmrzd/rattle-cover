@@ -1,13 +1,29 @@
 # Checking against Anthropic’s examples
 
+## Mutable state comparison
+
+The [v0.10 comparison](mutable-coverage.md) uses Python 3.9 or later and the same upstream Git revision for both binaries. From the rattle-cover checkout, use a sibling Rattle clone containing the commit.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+cargo build --release --locked
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev 0bd465f79ddf0a99190d67bbe6faa4f45e676c16 --root target/v09 rattle-cover
+python3 -B scripts/check_mutable.py ../rattle --baseline target/v09/bin/rattle-cover \
+  --report target/mutable-coverage.md --csv target/mutable-coverage.csv
+cmp docs/mutable-coverage.md target/mutable-coverage.md
+```
+
+Each CSV row identifies one of the original 10,541 skips. Filter `status` to `skipped` to review the remaining reasons, or look for analyzed rows where `postcondition` is true and `state_referenced` is zero. Blank counts indicate a skipped declaration. The script checks both source inventories, the two expected failures, per-file totals and exact declaration matches. Regression tests separately exercise link-only changes and ambiguous module contexts.
+
 ## Repository survey
 
 The [v0.9 report](repository-coverage.md) covers all tracked `.rt` paths. Use Python 3.9 or later and a local Git clone containing the pinned commit. The script reads committed blobs, so the upstream working tree can stay on any branch.
 
 ```sh
-cargo build --release --locked
-git clone https://github.com/anthropics/rattle.git ../rattle
-python3 scripts/survey_upstream.py ../rattle --report target/repository-coverage.md
+# Reuse the clone and v0.9 binary from the comparison above
+python3 scripts/survey_upstream.py ../rattle --binary target/v09/bin/rattle-cover \
+  --report target/repository-coverage.md
 cmp docs/repository-coverage.md target/repository-coverage.md
 ```
 

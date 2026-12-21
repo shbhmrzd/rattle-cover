@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub struct Survey {
     pub files: BTreeMap<String, File>,
     pub errors: BTreeMap<String, String>,
+    include_signatures: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -14,6 +15,22 @@ pub struct File {
     pub counts: Counts,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<Signature>,
+}
+
+/// An analyzed declaration and its evidence, without implementation text.
+#[derive(Debug, Serialize)]
+pub struct Signature {
+    pub name: String,
+    pub line: usize,
+    pub postcondition: bool,
+    pub referenced: usize,
+    pub conditional: usize,
+    pub unmentioned: usize,
+    pub unknown: usize,
+    pub state_pairs: usize,
+    pub state_referenced: usize,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -79,46 +96,63 @@ impl Survey {
                 .count(),
             ..Counts::default()
         };
+        let mut signatures = Vec::new();
         for f in review.functions {
             let post = f.hints.has_postcondition();
             counts.with_postcondition += usize::from(post);
-            let before = counts.referenced;
-            let mut all_unknown = true;
-            let mut all_referenced = true;
+            let mut sig = Signature {
+                name: f.name,
+                line: f.line,
+                postcondition: post,
+                referenced: 0,
+                conditional: 0,
+                unknown: 0,
+                unmentioned: 0,
+                state_pairs: 0,
+                state_referenced: 0,
+            };
             for (key, evidence) in f.branches.iter().flat_map(|b| &b.fields) {
                 counts.field_outcomes += 1;
-                all_unknown &= *evidence == Evidence::Unknown;
+                let state = !key.starts_with("result.") && key.split('.').nth(1) == Some("new");
+                sig.state_pairs += usize::from(state);
                 match evidence {
-                    Evidence::Unmentioned => {
-                        counts.unmentioned += 1;
-                        counts.unmentioned_without_postcondition += usize::from(!post);
-                    }
+                    Evidence::Unmentioned => sig.unmentioned += 1,
                     Evidence::Unknown => {
-                        counts.unknown += 1;
-                        counts.unknown_state += usize::from(
-                            key.split('.').nth(1) == Some("new") && !key.starts_with("result."),
-                        );
+                        sig.unknown += 1;
+                        counts.unknown_state += usize::from(state);
                     }
-                    Evidence::Conditional => counts.conditional += 1,
+                    Evidence::Conditional => sig.conditional += 1,
                     Evidence::Mentioned
                     | Evidence::Equality
                     | Evidence::Selector
                     | Evidence::Preserved => {
-                        counts.referenced += 1;
-                        continue;
+                        sig.referenced += 1;
+                        sig.state_referenced += usize::from(state);
                     }
                 }
-                all_referenced = false;
             }
-            counts.with_reference += usize::from(counts.referenced > before);
-            counts.unknown_only += usize::from(all_unknown);
-            counts.fully_referenced += usize::from(all_referenced);
+            counts.referenced += sig.referenced;
+            counts.unmentioned += sig.unmentioned;
+            counts.unknown += sig.unknown;
+            counts.conditional += sig.conditional;
+            if !post {
+                counts.unmentioned_without_postcondition += sig.unmentioned;
+            }
+            counts.with_reference += usize::from(sig.referenced > 0);
+            counts.unknown_only +=
+                usize::from(sig.referenced + sig.unmentioned + sig.conditional == 0);
+            counts.fully_referenced +=
+                usize::from(sig.unknown + sig.unmentioned + sig.conditional == 0);
+            if self.include_signatures {
+                signatures.push(sig);
+            }
         }
         self.files.insert(
             path.to_owned(),
             File {
                 counts,
                 skipped: review.skipped,
+                signatures,
             },
         );
     }
@@ -127,12 +161,25 @@ impl Survey {
 /// Inventory an in-memory snapshot. Pass BUILD files only when Bazel resolution
 /// is desired and include sibling specs/Lib.antt files to enable helper lookup.
 pub fn survey_files(sources: &BTreeMap<String, String>, bazel: bool) -> Result<Survey, String> {
-    let mut report = Survey::default();
+    survey_with_aliases(sources, bazel, &BTreeMap::new(), false)
+}
+
+/// Index aliases without counting extra files. Optionally retain per-function evidence totals.
+pub fn survey_with_aliases(
+    sources: &BTreeMap<String, String>,
+    bazel: bool,
+    aliases: &BTreeMap<String, String>,
+    include_signatures: bool,
+) -> Result<Survey, String> {
+    let mut report = Survey {
+        include_signatures,
+        ..Survey::default()
+    };
     let deps = if bazel {
         crate::bazel::connections(sources)
     } else {
         Default::default()
     };
-    crate::analyze_snapshot(sources, deps, Some(&mut report))?;
+    crate::analyze_snapshot(sources, deps, aliases, Some(&mut report))?;
     Ok(report)
 }

@@ -29,14 +29,20 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Inspect mutable state
+
+v0.10 analyzes **10,346 of the 10,541 signatures** previously skipped for unsupported mutable types or models. In [the matched comparison](docs/mutable-coverage.md), 5,200 have a recognized postcondition and 2,226 explicitly reference final state or IO. See [what the scanner can resolve](docs/analysis.md#mutable-state-resolution).
+
+Try `rattle-cover analyze examples/cache.rt`. The cache promises to preserve its map. Its hit counter is unmentioned. The scanner treats the map as one logical value, so it can check the counter independently.
+
 ## Survey a whole repository
 
-v0.9 analyzed **45,198 of 67,830 encountered signatures** across the full [upstream Rattle survey](docs/repository-coverage.md). Another 11,067 named `fn` patterns were outside the signature scan. The report separates unsupported signatures, opaque field evidence and unmentioned fields.
+On the same upstream revision, the scanner now analyzes **62,192 of 68,558 encountered signatures**. Another 10,339 named `fn` patterns fall outside its scope. The [v0.9 survey](docs/repository-coverage.md) provides the baseline.
 
 ```sh
 rattle-cover survey ../rattle --bazel --specs
 # From inside the repository being surveyed
-rattle-cover survey --git HEAD --bazel --specs --json > survey.json
+rattle-cover survey --git HEAD --bazel --specs --json --signatures > survey.json
 ```
 
 Use `survey` to find the files and types that limit coverage. It continues past individual syntax errors and exits **1** when the report is partial. Both failures in the upstream survey are intentional error fixtures. Use `analyze` or `diff` for strict review of a smaller scope. [Read the counts and exit codes](docs/analysis.md#repository-survey).

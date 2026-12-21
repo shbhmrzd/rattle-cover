@@ -752,3 +752,92 @@ fn survey_counts_links_once_and_includes_target_in_git_and_directories() {
     assert_eq!(git["mode"], "git");
     s.run(&["survey", "--git", "missing"], 2);
 }
+
+#[test]
+fn signature_details_separate_result_and_state_and_are_opt_in() {
+    let s = Sandbox::create();
+    s.write(
+        "src/lib.rt",
+        "struct Row{id:u8,value:u8}
+        fn write(s:&mut Row)->u8 ensures {s.new.id ≡ s.old.id} ensures {result ≡ 1} {}
+        fn ignored() {}",
+    );
+    s.run(&["survey", "--signatures"], 2);
+    let base = survey(&s, &[], 0);
+    assert!(base["files"]["src/lib.rt"]["signatures"].is_null());
+    let v = survey(&s, &["--signatures"], 0);
+    let rows = v["files"]["src/lib.rt"]["signatures"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "write");
+    assert_eq!(rows[0]["line"], 2);
+    assert_eq!(rows[0]["state_pairs"], 2);
+    assert_eq!(rows[0]["state_referenced"], 1);
+    assert_eq!(rows[0]["referenced"], 2);
+    assert_eq!(rows[0]["unmentioned"], 1);
+    assert_eq!(v["counts"], base["counts"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn bazel_aliases_supply_context_once_and_git_uses_the_committed_destination() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::create();
+    s.git(&["init", "-q"]);
+    s.write(
+        "app/lib.rt",
+        "mod data; struct Key{owner:u8}
+        fn store(s:&mut data::Row) ensures {s.new.key.owner ≡ 0} {}",
+    );
+    s.write(
+        "vendor/row.rt",
+        "pub struct Row{pub key:crate::Key}
+        fn reset(s:&mut Row) ensures {s.new ≡ s.old} {}",
+    );
+    s.write("vendor/other.rt", "pub struct Row{pub key:u8}");
+    let link = s.0.join("app/data.rt");
+    symlink("../vendor/row.rt", &link).unwrap();
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "module alias"]);
+    let v = survey(&s, &["--bazel"], 0);
+    assert_eq!(v["scanned_files"], 3);
+    assert_eq!(v["counts"]["analyzed"], 2);
+    assert_eq!(v["counts"]["fully_referenced"], 2);
+    assert_eq!(v["files"]["vendor/row.rt"]["counts"]["analyzed"], 1);
+    assert!(v["files"]["app/data.rt"].is_null());
+    assert_eq!(survey(&s, &[], 0)["counts"]["analyzed"], 0);
+    fs::remove_file(&link).unwrap();
+    symlink("../vendor/other.rt", &link).unwrap();
+    let git = survey(&s, &["--bazel", "--git", "HEAD"], 0);
+    assert_eq!(git["files"], v["files"]);
+    assert_eq!(survey(&s, &["--bazel"], 0)["counts"]["analyzed"], 1);
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "redirect link"]);
+    let diff = s.run(&["diff", "--git", "HEAD^", "HEAD", "--bazel", "--json"], 0);
+    assert!(String::from_utf8(diff.stdout)
+        .unwrap()
+        .contains("app/lib.rt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_cannot_escape_or_chain_or_supply_missing_modules() {
+    use std::os::unix::fs::symlink;
+    let s = Sandbox::create();
+    s.write(
+        "app/lib.rt",
+        "mod escape; mod via; mod link; mod absolute;
+        fn a(x:&mut escape::X) {} fn b(x:&mut via::X) {}
+        fn c(x:&mut link::X) {} fn d(x:&mut absolute::X) {}",
+    );
+    s.write("app/x.rt", "pub struct X{i:u8}");
+    s.write("external.rt", "pub struct X{i:u8}");
+    symlink("../external.rt", s.0.join("app/escape.rt")).unwrap();
+    symlink("missing/../x.rt", s.0.join("app/via.rt")).unwrap();
+    symlink("alias.rt", s.0.join("app/link.rt")).unwrap();
+    symlink("x.rt", s.0.join("app/alias.rt")).unwrap();
+    symlink(s.0.join("app/x.rt"), s.0.join("app/absolute.rt")).unwrap();
+    let v = survey(&s, &["app", "--bazel"], 0);
+    assert_eq!(v["counts"]["skipped"], 4);
+    assert_eq!(v["counts"]["analyzed"], 0);
+    assert_eq!(v["scanned_files"], 2);
+}

@@ -3,8 +3,10 @@ use rattle_cover::survey::{Counts, File};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-const HELP: &str = "rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json]
+const HELP: &str =
+    "rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json [--signatures]]
 Count .rt sources, signatures and field evidence, including target directories.
+Use --signatures with --json to list analyzed declarations and field counts.
 Report symlinks without following them. Continue past individual syntax errors.
 Exit 0 on a complete inventory, 1 for a partial report and 2 for input errors.";
 
@@ -29,6 +31,7 @@ struct Report {
 pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
     let mut scope = Scope::default();
     let mut json = false;
+    let mut signatures = false;
     let mut git = false;
     let mut root = None;
     for arg in args {
@@ -37,6 +40,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
             "--bazel" => scope.bazel = true,
             "--specs" => scope.specs = true,
             "--json" => json = true,
+            "--signatures" => signatures = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(0);
@@ -50,7 +54,10 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
         None if git => return Err("--git requires a revision".into()),
         None => ".".into(),
     };
-    let (survey, symlinks) = inputs::inventory(&input, git, scope)?;
+    if signatures && !json {
+        return Err("--signatures requires --json".into());
+    }
+    let (survey, symlinks) = inputs::inventory(&input, git, scope, signatures)?;
     let regular_files = survey.files.len() + survey.errors.len();
     if regular_files == 0 {
         return Err("no regular .rt files to survey".into());

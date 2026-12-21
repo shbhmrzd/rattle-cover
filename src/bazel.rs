@@ -72,7 +72,9 @@ fn literal<'a>(w: &[&'a str]) -> Option<&'a str> {
 
 fn rule(source: &str) -> Option<Rule> {
     let words = tokens(source)?;
-    let mut rule = None;
+    let mut rule: Option<Rule> = None;
+    let mut printing_test = false;
+    let mut names = BTreeSet::new();
     let mut i = 0;
     while i < words.len() {
         let [callee, "(", ..] = &words[i..] else {
@@ -81,13 +83,31 @@ fn rule(source: &str) -> Option<Rule> {
         let end = next(&words, i + 1);
         let args = &words[i + 2..end - 1];
         i = end;
-        if !matches!(*callee, "rattle_library" | "rattle_binary") {
+        // The upstream test harness forwards its literal deps to a binary.
+        // Do not recognize unrelated macros with the same short name.
+        if *callee == "load" {
+            let mut items = parts(args);
+            let harness =
+                items.next().and_then(literal) == Some("//compiler/test-harness:defs.bzl");
+            for item in items {
+                if item.starts_with(&["printing_test", "="]) {
+                    return None;
+                }
+                if literal(item) == Some("printing_test") {
+                    if !harness || printing_test {
+                        return None;
+                    }
+                    printing_test = true;
+                }
+            }
             continue;
         }
-        // Multiple rules can select different sources and sets of dependencies.
-        if rule.is_some() {
-            return None;
-        }
+        let binary = match *callee {
+            "rattle_library" => false,
+            "rattle_binary" => true,
+            "printing_test" if printing_test => true,
+            _ => continue,
+        };
         let mut name = None;
         let mut deps = None;
         for arg in parts(args) {
@@ -101,15 +121,31 @@ fn rule(source: &str) -> Option<Rule> {
                 _ => return None,
             }
         }
-        rule = Some(Rule {
+        let candidate = Rule {
             name: name?.to_owned(),
             deps: deps
                 .unwrap_or_default()
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            binary: *callee == "rattle_binary",
-        });
+            binary,
+        };
+        // Proof and execution targets can share src/main.rt. Only accept
+        // variants if every binary has exactly the same literal edges.
+        if !names.insert(candidate.name.clone()) {
+            return None;
+        }
+        if let Some(previous) = &rule {
+            if !previous.binary
+                || !binary
+                || previous.deps != candidate.deps
+                || previous.name.split('.').next() != candidate.name.split('.').next()
+            {
+                return None;
+            }
+        } else {
+            rule = Some(candidate);
+        }
     }
     rule
 }

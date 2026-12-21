@@ -1,7 +1,7 @@
 //! Index declarations by their source module. No global fallback by short name.
 use crate::{
     find_top, next, qualifiers,
-    shapes::{angle_end, binder, parts, type_end},
+    shapes::{angle_end, binder, parameters, parts, type_end},
     AbstractKind, Words,
 };
 use std::{
@@ -10,11 +10,17 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) enum LibraryShape {
+    Value,
+    Unit,
+}
+
 pub(crate) enum Body<'a> {
     Record(Vec<(&'a str, Words<'a>)>),
     Tuple(Vec<Words<'a>>),
     Alias(Words<'a>),
     Enum(Words<'a>),
+    Foreign,
     Unsupported,
 }
 
@@ -30,7 +36,7 @@ struct Module<'a> {
     ambiguous: BTreeSet<&'a str>,
     children: BTreeMap<&'a str, String>,
     models: Vec<Implementation<'a>>,
-    wildcard: bool,
+    globs: Vec<Vec<&'a str>>,
 }
 
 impl Module<'_> {
@@ -98,10 +104,9 @@ impl<'a> Implementation<'a> {
             .position(|s| *s == "<")
             .unwrap_or(self.target.len());
         let (args, _) = binder(self.target, pos)?;
-        if parts(args).count() != parts(decl.params).count() {
-            return None;
-        }
-        for arg in parts(args) {
+        let args = parts(args).collect::<Vec<_>>();
+        parameters(decl.params, &args)?;
+        for arg in args {
             match arg {
                 [var] | ["'", var] if vars.remove(*var) => (),
                 _ => return None,
@@ -182,7 +187,8 @@ fn import<'a>(m: &mut Module<'a>, prefix: &[&'a str], w: Words<'a>, depth: usize
         return;
     };
     if last == "*" {
-        m.wildcard = true;
+        full.pop();
+        m.globs.push(full);
         return;
     }
     let key = alias.unwrap_or(last);
@@ -191,19 +197,22 @@ fn import<'a>(m: &mut Module<'a>, prefix: &[&'a str], w: Words<'a>, depth: usize
     }
 }
 
+fn field_type<'a>(mut f: Words<'a>) -> Words<'a> {
+    while f.starts_with(&["#", "["]) {
+        f = &f[next(f, 1)..];
+    }
+    match f {
+        ["pub", "(", "crate" | "super" | "self" | "in", ..] if next(f, 1) < f.len() => {
+            &f[next(f, 1)..]
+        }
+        ["pub", rest @ ..] => rest,
+        _ => f,
+    }
+}
+
 fn record<'a>(w: Words<'a>) -> Body<'a> {
     let mut fields = vec![];
-    for mut f in parts(w) {
-        while f.starts_with(&["#", "["]) {
-            f = &f[next(f, 1)..];
-        }
-        if let Some(rest) = f.strip_prefix(&["pub"]) {
-            f = if rest.first() == Some(&"(") {
-                &rest[next(rest, 0)..]
-            } else {
-                rest
-            };
-        }
+    for f in parts(w).map(field_type) {
         if f.first() == Some(&"ghost") {
             continue;
         }
@@ -235,11 +244,7 @@ fn declaration<'a>(w: Words<'a>, at: usize) -> Option<(Decl<'a>, usize)> {
     }
     let body = match *w.get(i)? {
         "{" if w[at] == "enum" => Body::Enum(&w[i + 1..next(w, i) - 1]),
-        "(" => Body::Tuple(
-            parts(&w[i + 1..next(w, i) - 1])
-                .map(|part| part.strip_prefix(&["pub"]).unwrap_or(part))
-                .collect(),
-        ),
+        "(" => Body::Tuple(parts(&w[i + 1..next(w, i) - 1]).map(field_type).collect()),
         "{" => record(&w[i + 1..next(w, i) - 1]),
         _ => Body::Unsupported,
     };
@@ -283,7 +288,7 @@ impl<'a> Index<'a> {
                 else {
                     continue;
                 };
-                if let Some((module, name)) = index.resolve(file, &names, 0, true) {
+                if let Some((module, name)) = index.resolve_type(file, &names) {
                     let Some(decl) = index.modules[&module].defs.get(name) else {
                         continue;
                     };
@@ -314,6 +319,25 @@ impl<'a> Index<'a> {
         let mut i = 0;
         while i < w.len() {
             match &w[i..] {
+                ["extern", "\"Rust\"", "{", ..] => {
+                    // Extern types have names but no visible storage layout.
+                    // Only direct type declarations supply opaque values.
+                    let end = next(w, i + 2);
+                    let mut j = i + 3;
+                    while j < end - 1 {
+                        if let ["type", name, ";", ..] = &w[j..] {
+                            let decl = Decl {
+                                params: &[],
+                                body: Body::Foreign,
+                            };
+                            if m.defs.insert(name, decl).is_some() {
+                                m.ambiguous.insert(name);
+                            }
+                        }
+                        j = next(w, j);
+                    }
+                    i = end;
+                }
                 ["mod", name, delim @ (";" | "{"), ..] => {
                     let child = if *delim == "{" {
                         let id = format!("{file}::{name}");
@@ -407,6 +431,11 @@ impl<'a> Index<'a> {
         Some(root)
     }
 
+    pub fn in_crate(&self, file: &str) -> bool {
+        self.root(file)
+            .is_some_and(|root| matches!(root.rsplit('/').next(), Some("lib.rt" | "main.rt")))
+    }
+
     fn resolve(
         &self,
         file: &str,
@@ -427,7 +456,13 @@ impl<'a> Index<'a> {
             "super" => self.parents.get(file)?.as_deref()?,
             "crate" => self.root(file)?,
             _ => {
-                if let Some(pre) = m.imports.get(key) {
+                // In `use compact::{compact, Numbers}` the function has
+                // the same name as the module. It cannot qualify Numbers.
+                if let Some(pre) = m
+                    .imports
+                    .get(key)
+                    .filter(|p| tail.is_empty() || p.as_slice() != [key, key])
+                {
                     if m.defs.contains_key(key) {
                         return None;
                     }
@@ -453,10 +488,58 @@ impl<'a> Index<'a> {
         self.resolve(scope, tail, depth + 1, false)
     }
 
+    // A glob may contribute a directly declared type, or leave an
+    // unshadowed prelude type alone. Every glob must be accounted for.
+    // Never chase transitive globs or use a global short-name fallback.
+    fn resolve_type(&self, file: &str, names: &[&'a str]) -> Option<(String, &'a str)> {
+        let direct = self.resolve(file, names, 0, true)?;
+        let [name] = names else { return Some(direct) };
+        let local = &self.modules[file];
+        if local.defs.contains_key(name) || local.imports.contains_key(name) {
+            return Some(direct);
+        }
+        let mut found = None;
+        for glob in &local.globs {
+            if glob.is_empty() {
+                return None;
+            }
+            // A known enum glob imports variants, not arbitrary types.
+            if let Some((scope, key)) = self.resolve(file, glob, 0, true) {
+                if let Some(Decl {
+                    body: Body::Enum(variants),
+                    ..
+                }) = self.modules[&scope].defs.get(key)
+                {
+                    if variants.contains(name) {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            let mut path = glob.clone();
+            path.push(name);
+            let (scope, key) = self.resolve(file, &path, 0, true)?;
+            let module = &self.modules[&scope];
+            if module.defs.contains_key(key) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((scope, key));
+            } else if !module.globs.is_empty()
+                || module.children.contains_key(key)
+                || key != *name
+                || module.imports.contains_key(key)
+            {
+                return None;
+            }
+        }
+        Some(found.unwrap_or(direct))
+    }
+
     // An inherent impl may appear in a sibling module of the type it extends.
     pub fn declared(&self, file: &str, ty: Words<'a>) -> bool {
         path(ty)
-            .and_then(|names| self.resolve(file, &names, 0, true))
+            .and_then(|names| self.resolve_type(file, &names))
             .is_some_and(|(scope, name)| self.local(&scope, name))
     }
 
@@ -486,17 +569,49 @@ impl<'a> Index<'a> {
             .and_then(Option::as_ref)
     }
 
-    // Recognize a few wrapped standard types only by their full source path.
-    pub fn standard_wrapper(&self, file: &str, names: &[&str], arity: usize) -> bool {
-        let Some(full) = self.modules[file].expand_import(names) else {
-            return false;
-        };
-        matches!(
-            (full.as_slice(), arity),
-            (["std" | "core", "fmt", "Result"], 0)
-                | (["std" | "core", "fmt", "Formatter"], 0 | 1)
-                | (["std" | "core", "object", "RefDyn"], 2)
-        )
+    // Only known paths with the declared arity have a library model.
+    // A local module or a renamed dependency called std must not qualify.
+    pub fn standard_wrapper(
+        &self,
+        file: &str,
+        names: &[&str],
+        arity: usize,
+    ) -> Option<LibraryShape> {
+        let module = &self.modules[file];
+        let full = module.expand_import(names)?;
+        let root = *full.first()?;
+        if module.children.contains_key(root)
+            || module.defs.contains_key(root)
+            || module.ambiguous.contains(root)
+            || module.imports.contains_key(root)
+        {
+            return None;
+        }
+        match (full.as_slice(), arity) {
+            // The Rattle Owns instances expose Unit, never the cell contents.
+            (
+                ["std" | "core", "sync", "atomic", "AtomicBool" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicUsize"
+                | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicIsize"],
+                0,
+            )
+            | (["std" | "core", "sync", "atomic", "AtomicPtr" | "Atomic"], 1)
+            | (["std" | "core", "cell", "Cell" | "OnceCell" | "RefCell"], 1) => {
+                Some(LibraryShape::Unit)
+            }
+            (["std", "collections", "HashMap"], 2 | 3)
+            | (["std", "collections", "HashSet"], 1 | 2)
+            | (["std", "collections", "BTreeMap"], 2)
+            | (["std", "collections", "BTreeSet" | "BinaryHeap" | "VecDeque"], 1)
+            | (["std", "sync", "Mutex"], 1 | 2)
+            | (["std", "sync", "Arc"], 1)
+            | (["std" | "core", "ptr", "NonNull"], 1)
+            | (["std", "rc", "Rc"], 1)
+            | (["std" | "core", "cell", "UnsafeCell"], 1)
+            | (["std" | "core", "fmt", "Result"], 0)
+            | (["std" | "core", "fmt", "Formatter"], 0 | 1)
+            | (["std" | "core", "object", "RefDyn"], 2) => Some(LibraryShape::Value),
+            _ => None,
+        }
     }
 
     pub fn lookup(
@@ -521,13 +636,13 @@ impl<'a> Index<'a> {
                 }
             }
         }
-        let (scope, name) = self.resolve(file, names, 0, true)?;
+        let (scope, name) = self.resolve_type(file, names)?;
         if matches!(self.models.get(&(scope.clone(), name)), Some(None)) {
             return None;
         }
         let m = self.modules.get(&scope)?;
         let decl = m.defs.get(name);
-        if decl.is_none() && (names.len() != 1 || m.wildcard || scope != file) {
+        if decl.is_none() && (names.len() != 1 || scope != file) {
             return None;
         }
         Some((scope, decl, name))

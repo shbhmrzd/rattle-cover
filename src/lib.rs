@@ -33,6 +33,7 @@ pub enum AbstractKind {
     ImplTrait,
     DynTrait,
     Library,
+    Foreign,
     IoLog,
 }
 
@@ -44,6 +45,7 @@ impl AbstractKind {
             Self::ImplTrait => "impl Trait",
             Self::DynTrait => "dyn Trait",
             Self::Library => "library value",
+            Self::Foreign => "foreign value",
             Self::IoLog => "IO log",
         }
     }
@@ -499,7 +501,7 @@ fn scan<'a>(
 pub fn analyze_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
-    analyze_snapshot(sources, bazel::Dependencies::new(), None)
+    analyze_snapshot(sources, bazel::Dependencies::new(), &BTreeMap::new(), None)
 }
 
 /// Resolve literal local Bazel dependencies inside one source snapshot.
@@ -507,12 +509,22 @@ pub fn analyze_files(
 pub fn analyze_bazel_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
-    analyze_snapshot(sources, bazel::connections(sources), None)
+    analyze_bazel_with_aliases(sources, &BTreeMap::new())
+}
+
+/// Supply additional module names for regular sources in the same snapshot.
+/// Aliases share tokens and contribute no extra reports.
+pub fn analyze_bazel_with_aliases(
+    sources: &BTreeMap<String, String>,
+    aliases: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Review>, String> {
+    analyze_snapshot(sources, bazel::connections(sources), aliases, None)
 }
 
 fn analyze_snapshot(
     sources: &BTreeMap<String, String>,
     deps: bazel::Dependencies,
+    aliases: &BTreeMap<String, String>,
     mut survey: Option<&mut survey::Survey>,
 ) -> Result<BTreeMap<String, Review>, String> {
     let mut tokens = BTreeMap::new();
@@ -545,16 +557,37 @@ fn analyze_snapshot(
             },
         }
     }
-    let words = tokens
+    let mut words: BTreeMap<_, _> = tokens
         .iter()
         .map(|(k, t)| (k.clone(), t.words.as_slice()))
         .collect();
+    for (alias, target) in aliases {
+        if let Some(t) = tokens.get(target) {
+            words.entry(alias.clone()).or_insert(t.words.as_slice());
+        }
+    }
     let mut index = Index::build(&words, deps);
     index.helpers = helpers;
+    // A vendored source outside a crate can have exactly one use as a
+    // module. Resolve names there, keeping the original path in reports.
+    let mut contexts = BTreeMap::new();
+    for (alias, target) in aliases {
+        if tokens.contains_key(target)
+            && !tokens.contains_key(alias)
+            && !index.in_crate(target)
+            && index.in_crate(alias)
+        {
+            contexts
+                .entry(target)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(alias));
+        }
+    }
     let mut reviews = BTreeMap::new();
     for (file, t) in &tokens {
         let mut visited = 0;
-        let result = scan(t, file, &index, survey.is_some().then_some(&mut visited));
+        let context = contexts.get(file).copied().flatten().unwrap_or(file);
+        let result = scan(t, context, &index, survey.is_some().then_some(&mut visited));
         match (result, &mut survey) {
             (Ok(review), Some(report)) => report.record(file, &t.words, review, visited),
             (Err(e), Some(report)) => {
