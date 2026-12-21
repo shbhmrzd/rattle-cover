@@ -1,0 +1,11 @@
+pub struct Cart {
+    pub owner: u64,
+    pub quantity: u32,
+}
+
+// The predicate keeps the owner. Should callers also be promised an empty cart?
+pub fn empty(cart: &mut Cart)
+    ensures { specs.SameOwner cart.old cart.new }
+{
+    cart.quantity = 0;
+}

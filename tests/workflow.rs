@@ -998,3 +998,94 @@ fn git_diff_surfaces_a_lost_constructor_guard_in_an_unchanged_caller() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("requested matches some") && text.contains("c.new.owner"));
 }
+
+#[test]
+fn omission_survey_uses_the_requested_tree_and_keeps_all_gaps() {
+    let s = Sandbox::create();
+    s.git(&["init", "-q"]);
+    s.write(
+        "src/lib.rt",
+        "pub struct State { id:u8, size:u32, flag:bool }
+fn update(x:&mut State) ensures { specs.Same x.old x.new } {
+    x.size = 0;
+}",
+    );
+    s.write(
+        "specs/Lib.antt",
+        "pub Same : State → State → Type 0\nSame a b = a.id ≡ b.id",
+    );
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "example"]);
+    s.run(&["survey", "--omissions"], 2);
+    let text = String::from_utf8(s.run(&["survey", "--omissions", "--specs"], 0).stdout).unwrap();
+    assert!(text.contains("Predicate omissions 2 | candidates 1"));
+    assert!(text.contains("[candidate] src/lib.rt:3") && !text.contains("x.new.flag"));
+    let triage = s.run(
+        &["analyze", "--triage", "--specs", "--fail-on-gap", "--json"],
+        1,
+    );
+    let gaps: serde_json::Value = serde_json::from_slice(&triage.stdout).unwrap();
+    assert_eq!(gaps["triage"]["findings"].as_array().unwrap().len(), 2);
+    assert_eq!(gaps["triage"]["priority"], 1);
+    // A method call blocks the older sibling-write heuristic. Only
+    // the review-tier omissions without direct evidence can be grouped.
+    s.write(
+        "src/lib.rt",
+        "pub struct State { id:u8, size:u32, flag:bool }
+fn update(x:&mut State) ensures { specs.Same x.old x.new } {
+    x.refresh(); x.size = 0;
+}",
+    );
+    let brief = s.run(&["analyze", "--triage", "--specs"], 0);
+    assert!(String::from_utf8(brief.stdout)
+        .unwrap()
+        .contains("grouped here"));
+    s.write("src/lib.rt", "fn replacement() {}");
+    let survey = |args: &[&str]| {
+        serde_json::from_slice::<serde_json::Value>(&s.run(args, 0).stdout).unwrap()
+    };
+    let baseline = survey(&["survey", "--git", "HEAD", "--specs", "--json"]);
+    let report = survey(&[
+        "survey",
+        "--git",
+        "HEAD",
+        "--specs",
+        "--omissions",
+        "--json",
+    ]);
+    assert!(baseline.get("predicate_omissions").is_none());
+    assert_eq!(report["counts"], baseline["counts"]);
+    assert_eq!(report["predicate_omissions"]["candidates"], 1);
+    assert_eq!(report["predicate_omissions"]["no_local_write"], 1);
+    let rows = report["files"]["src/lib.rt"]["predicate_omissions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["signal"] == "final_literal"
+        && r["source_line"] == 3
+        && r["status"] == "candidate"));
+    assert_eq!(
+        survey(&["survey", "--specs", "--omissions", "--json"])["predicate_omissions"]["total"],
+        0
+    );
+}
+
+#[test]
+fn lack_of_mutation_does_not_hide_omitted_return_fields() {
+    let s = Sandbox::create();
+    s.write(
+        "src/lib.rt",
+        "pub struct Pair { a:u8, b:u8 }
+fn make() -> Pair ensures { specs.Valid result } { helper() }",
+    );
+    s.write(
+        "specs/Lib.antt",
+        "pub Valid : Pair → Type 0\nValid x = x.a ≡ 0",
+    );
+    let out = s.run(&["analyze", "--triage", "--specs"], 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("result.b") && !text.contains("grouped here"),
+        "{text}"
+    );
+}

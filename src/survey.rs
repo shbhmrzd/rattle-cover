@@ -8,6 +8,7 @@ pub struct Survey {
     pub files: BTreeMap<String, File>,
     pub errors: BTreeMap<String, String>,
     include_signatures: bool,
+    include_omissions: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -17,6 +18,8 @@ pub struct File {
     pub skipped: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<Signature>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub predicate_omissions: Vec<crate::omissions::Omission>,
 }
 
 /// An analyzed declaration and its evidence, without implementation text.
@@ -99,7 +102,11 @@ impl Survey {
             ..Counts::default()
         };
         let mut signatures = Vec::new();
+        let mut predicate_omissions = Vec::new();
         for f in review.functions {
+            if self.include_omissions {
+                predicate_omissions.extend(f.predicate_omissions());
+            }
             let post = f.hints.has_postcondition();
             counts.with_postcondition += usize::from(post);
             let mut sig = Signature {
@@ -156,6 +163,7 @@ impl Survey {
                 counts,
                 skipped: review.skipped,
                 signatures,
+                predicate_omissions,
             },
         );
     }
@@ -174,8 +182,21 @@ pub fn survey_with_aliases(
     aliases: &BTreeMap<String, String>,
     include_signatures: bool,
 ) -> Result<Survey, String> {
+    survey_detailed(sources, bazel, aliases, include_signatures, false)
+}
+
+/// Include per-pair omission evidence only when requested. Large
+/// repositories can have many thousands of such paths.
+pub fn survey_detailed(
+    sources: &BTreeMap<String, String>,
+    bazel: bool,
+    aliases: &BTreeMap<String, String>,
+    include_signatures: bool,
+    include_omissions: bool,
+) -> Result<Survey, String> {
     let mut report = Survey {
         include_signatures,
+        include_omissions,
         ..Survey::default()
     };
     let deps = if bazel {

@@ -213,9 +213,28 @@ An assignment can be conditional or unreachable. An unconditional `sibling_write
 
 `--fail-on-priority` implies triage and exits 1 for priority rows. `--triage --fail-on-gap` shows the short list and still exits 1 for **any** gap, including the backlog. The two exit policies are mutually exclusive. Use `--gaps-only` separately for the unranked list. Invalid invocations and scans with no supported functions exit 2.
 
+## Predicate omissions
+
+`survey --specs --omissions` selects pairs that were unknown before expanding a predicate and unmentioned afterwards **in the same analysis**. With `--json`, the top-level `predicate_omissions` object counts signals. Each affected file has a `predicate_omissions` array. Join by file, `function`, `declaration_line`, zero-based `outcome` and `field`. The outcome's `line` and `condition` are separate from the optional body `source_line`. Source lines start at one. Rust callers can use `Function::predicate_omissions()` or `survey::survey_detailed`. The [v0.14 comparison](omission-triage.md) selects a smaller set using a second analysis of the same sources.
+
+Each pair gets its strongest observation. Only the first row below creates candidates. All other signals stay open.
+
+| Signals in priority order | How to interpret them |
+| --- | --- |
+| `final_literal`, `final_length`, `final_some`, `error_restore` | A final top-level assignment on a single “all returns” outcome sets a decimal integer or boolean, records a sibling collection length (possibly via `checked::to_u32`), sets `Some(...)`, or puts back an entry `to_vec()` snapshot immediately before `Err(e)`. |
+| `field_assignment` | An exact tracked path occurs on the left of an assignment, including some tuple and compound writes. This may be temporary or conditional. |
+| `collection_edit` | A method name such as `push` or `extend_from_slice` suggests a mutation. The receiver and method contract require review. |
+| `mutable_loan` | A direct `&mut` targets this path or an ancestor. A borrow can expose many fields without changing any of them. |
+| `shared_projection` | A path through `.now.` lacks stronger evidence. The reference itself could change. |
+| `no_local_write` | The scanner has no stronger signal. Return values can be constructed directly. |
+
+The first three exit patterns reject explicit returns. Rollback allows early `return Ok(...)` and requires an otherwise unused local snapshot. Propagation via `?`, possible rebinding of a named root, nested functions and most macro calls block promotion. These are token checks. They cannot establish reachability, callee effects, aliasing, shared interior state or the semantics of constructors. A method call, write through an index or replacement of a whole record can escape detection. Evidence for ordinary writes and loans is local to the function and may not apply to every outcome.
+
+`analyze --specs --triage` groups review-tier mutable fields with the last two signals in its text output. Existing priority decisions and more specific review patterns take precedence. The JSON findings retain all rows. Body hints never change coverage, comparisons or exit policies.
+
 ## Assessing review cases
 
-Every review row gets one of three assessments. A **candidate** offers a clause to consider. **Explained** records a reason why extending the contract might be inappropriate. **Open** means more information is needed. None suppresses a gap or affects the priority threshold. [See all eight cases](review.md).
+Every review row gets one of three assessments. A **candidate** identifies a possible contract improvement. **Explained** records a reason why extending the contract might be inappropriate. **Open** means more information is needed. None suppresses a gap or affects the priority threshold. [See all eight cases](review.md).
 
 The following observations require a single unconditional outcome outside custom specifications. They use the current file and skip unsupported shapes.
 
@@ -227,7 +246,7 @@ The following observations require a single unconditional outcome outside custom
 | `custom_clone_reset` | Explained | A derived clone contains a locally implemented clone. Its relation compares a different field, and its constructor explicitly initializes this field to zero. |
 | `associated_constant` | Explained | A local returned trait has no receiver methods and declares a natural-number ghost constant. The single clause equates this member to a numeral. |
 
-Open rows use `io_only`, `dynamic_state` or `insufficient_evidence` to guide the next question. The scanner does no method dispatch, path execution, invariant reasoning or proof checking. Aliases, additional statements and indirect calls can prevent a match.
+Other open rows use `io_only`, `dynamic_state` or `insufficient_evidence` to guide the next question. The scanner does no method dispatch, path execution, invariant reasoning or proof checking. Aliases, additional statements and indirect calls can prevent a match.
 
 An explicit clause of the form `(x.new.a ≡ x.old.a) ⊎ (x.new.a ≡ value)` now counts as `mentioned` in either order. Both alternatives must name the same tracked path and the replacement must be a simple name. Other disjunctions remain opaque. Replacing unconditional preservation with this choice produces a regression.
 
@@ -243,6 +262,6 @@ Unchanged evidence is quiet. Adding an unmentioned field to a new function or ou
 - v0.8 adds the field label `conditional`. The optional branch `conditions` map lists normalized guards by field. The optional function `spec_helper` contains the helper name and definition line in `specs/Lib.antt`. Consumers with a fixed set of labels should handle `conditional` in both analysis and diff reports.
 - Optional `abstract_outputs` maps whole-value paths to `model`, `owns`, `impl_trait`, `dyn_trait`, `library`, `foreign` or `io_log`. The optional `trait_members` and `specs` arrays identify returned implementation members and supported spec forms. The summary counts `abstract_outputs` as a subset of whole values, `spec_functions` once per function and `unknown_only_functions` when every field label is unknown. Ghost definitions stay out of JSON.
 - `analyze --triage --json` adds a top-level `triage` object with `priority`, `review` and `backlog` counts and a `findings` array ordered by tier. Each row contains `path`, `function`, `declaration_line`, outcome `line`, `condition`, `field`, `has_postcondition`, `tier` and `reason`. Assignment hints include `write_line` and may have a `suggestion`. The three counts sum to `summary.gaps`. Rust users can call `Function::triage()` for a single function.
-- `triage.review_summary` counts `candidate`, `explained` and `open`. They sum to `triage.review`. Only review rows carry `assessment`, with `status`, `signal` and an optional supporting `source_line` in the same file. Candidates provide the proposed clause in the row's `suggestion` field.
+- `triage.review_summary` counts `candidate`, `explained` and `open`. They sum to `triage.review`. Only review rows carry `assessment`, with `status`, `signal` and an optional supporting `source_line` in the same file. Where available, `suggestion` gives a proposed clause. Exit effects describe what to check without generating a clause.
 - `diff --json` emits its own schema version 1. The root includes the input mode and names, summary and findings. Each finding includes a level, reason, path, function, condition, field, before and after labels, and old and new line numbers. Unavailable values are null. A line identifies the first matching guard, or the function declaration for unconditional evidence. Paths in a direct two-file comparison name the second input.
 - Output is deterministic for identical inputs. Use the process exit code to check whether the command completed or the selected policy triggered. Invalid input can terminate before a JSON document is available.

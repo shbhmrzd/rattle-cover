@@ -78,6 +78,7 @@ pub struct Gap<'a> {
 
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct Hints {
+    pub(crate) omissions: crate::omissions::Findings,
     pub(crate) assessments: BTreeMap<String, (Assessment, Option<String>)>,
     post: bool,
     // Each entry stores the reason and a supporting assignment line.
@@ -183,7 +184,7 @@ impl Function {
                 }
             }
         }
-        for branch in &self.branches {
+        for (ordinal, branch) in self.branches.iter().enumerate() {
             let roots: BTreeSet<_> = branch
                 .fields
                 .iter()
@@ -222,6 +223,7 @@ impl Function {
                 let assessment = (reason.tier() == Tier::Review).then(|| {
                     observation
                         .map(|o| o.0)
+                        .or_else(|| self.hints.omissions.get(&ordinal)?.get(field).copied())
                         .unwrap_or_else(|| Assessment::open(self, field, reason))
                 });
                 let suggestion = suggestion.or_else(|| observation.and_then(|o| o.1.clone()));

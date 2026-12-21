@@ -1,12 +1,32 @@
 # Checking against Anthropic’s examples
 
+## Omission comparison
+
+Use a fresh build directory, stable Rust, Git history and Python 3.9 or later. Start at the project root and reuse an existing upstream clone if available. Build the three scanner versions against the same dependency artifacts. The comparison loads two complete analyses at a time.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+mkdir -p target/v13/release target/v14/release
+git archive 666bfc1bd9aaa77bea813b2c33aa20043b533835 Cargo.toml Cargo.lock src | tar -x -C target/v13
+git archive 5dcc5c5972a3d765c2b560ad912ebce6c04f02a6 Cargo.toml Cargo.lock src | tar -x -C target/v14
+for name in v13 v14; do
+  cargo build --release --locked --manifest-path "target/$name/Cargo.toml" --target-dir target/omission-bench
+  cp target/omission-bench/release/rattle-cover target/omission-bench/release/librattle_cover.rlib "target/$name/release/"
+done
+cargo build --release --locked --target-dir target/omission-bench
+python3 -B scripts/check_omissions.py ../rattle --current target/omission-bench/release \
+  --report target/omission-triage.md --csv target/omission-triage.csv --shortlist target/omission-review.csv
+cmp docs/omission-triage.md target/omission-triage.md
+```
+
+The [review](omission-triage.md) follows each v0.13 unknown that became unmentioned in v0.14. It checks the same fields, conditions, skips, tiers and suggestions against v0.15. The script verifies the Git inventory, two deliberate syntax failures and CLI evidence for every selected pair. The full CSV includes grouped context. The shorter file lists every pair with a supporting line. Four tentative clauses are tested only in memory. An unexpected label change fails the comparison.
+
 ## Pattern comparison
 
 The [v0.14 comparison](pattern-coverage.md) uses v0.13, the [pattern-only commit](https://github.com/shbhmrzd/rattle-cover/commit/a98680a5bf9b0caae0f0d96847c9f33bef2c6f7a) and the complete v0.14 checkout. Use Git with the repository history available, Python 3.9 or later and the same stable Rust toolchain for all three builds. Run from the project root.
 
 ```sh
-git clone https://github.com/anthropics/rattle.git ../rattle
-mkdir -p target/v13/release target/pattern-control/release
+mkdir -p target/v13/release target/pattern-control/release target/v14
 git archive 666bfc1bd9aaa77bea813b2c33aa20043b533835 Cargo.toml Cargo.lock src | tar -x -C target/v13
 git archive a98680a5bf9b0caae0f0d96847c9f33bef2c6f7a Cargo.toml Cargo.lock src | tar -x -C target/pattern-control
 for name in v13 pattern-control; do
@@ -14,7 +34,8 @@ for name in v13 pattern-control; do
   cp target/pattern-bench/release/rattle-cover target/pattern-bench/release/librattle_cover.rlib "target/$name/release/"
 done
 cargo clean --release --target-dir target/pattern-bench -p rattle-cover
-cargo build --release --locked --target-dir target/pattern-bench
+git archive 5dcc5c5972a3d765c2b560ad912ebce6c04f02a6 Cargo.toml Cargo.lock src | tar -x -C target/v14
+cargo build --release --locked --manifest-path target/v14/Cargo.toml --target-dir target/pattern-bench
 python3 -B scripts/check_patterns.py ../rattle --current target/pattern-bench/release \
   --report target/pattern-coverage.md --csv target/pattern-coverage.csv
 cmp docs/pattern-coverage.md target/pattern-coverage.md

@@ -1,0 +1,5 @@
+from Rattle.cart.types use Cart
+from std.Path use ◌≡◌
+
+abbrev pub SameOwner : Cart → Cart → Type 0
+SameOwner before after = after.owner ≡ before.owner

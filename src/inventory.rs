@@ -1,14 +1,49 @@
 use crate::inputs::{self, Scope};
-use rattle_cover::survey::{Counts, File};
+use rattle_cover::{
+    review::{Signal, Status},
+    survey::{Counts, File},
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 const HELP: &str =
-    "rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json [--signatures]]
+    "rattle-cover survey [PATH | --git REV] [--bazel] [--specs [--omissions]] [--json [--signatures]]
 Count .rt sources, signatures and field evidence, including target directories.
+Use --specs --omissions to triage omissions exposed by predicate expansion.
+Add --json for all rows including indirect and unresolved effects.
 Use --signatures with --json to list analyzed declarations and field counts.
 Report symlinks without following them. Continue past individual syntax errors.
 Exit 0 on a complete inventory, 1 for a partial report and 2 for input errors.";
+
+#[derive(Default, Serialize)]
+struct Omissions {
+    total: usize,
+    candidates: usize,
+    assignments: usize,
+    collection_edits: usize,
+    mutable_loans: usize,
+    shared_projections: usize,
+    no_local_write: usize,
+}
+
+impl Omissions {
+    fn add(&mut self, file: &File) {
+        for row in &file.predicate_omissions {
+            self.total += 1;
+            match row.assessment.signal {
+                Signal::FinalLiteral
+                | Signal::FinalLength
+                | Signal::FinalSome
+                | Signal::ErrorRestore => self.candidates += 1,
+                Signal::FieldAssignment => self.assignments += 1,
+                Signal::CollectionEdit => self.collection_edits += 1,
+                Signal::MutableLoan => self.mutable_loans += 1,
+                Signal::SharedProjection => self.shared_projections += 1,
+                _ => self.no_local_write += 1,
+            }
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct Report {
@@ -22,6 +57,8 @@ struct Report {
     scanned_files: usize,
     files_with_functions: usize,
     counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predicate_omissions: Option<Omissions>,
     skip_reasons: BTreeMap<String, usize>,
     errors: BTreeMap<String, String>,
     symlinks: Vec<String>,
@@ -32,6 +69,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
     let mut scope = Scope::default();
     let mut json = false;
     let mut signatures = false;
+    let mut omissions = false;
     let mut git = false;
     let mut root = None;
     for arg in args {
@@ -40,6 +78,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
             "--bazel" => scope.bazel = true,
             "--specs" => scope.specs = true,
             "--json" => json = true,
+            "--omissions" => omissions = true,
             "--signatures" => signatures = true,
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -57,7 +96,11 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
     if signatures && !json {
         return Err("--signatures requires --json".into());
     }
-    let (survey, symlinks) = inputs::inventory(&input, git, scope, signatures)?;
+    if omissions && !scope.specs {
+        return Err("--omissions requires --specs".into());
+    }
+    let (survey, symlinks) = inputs::inventory(&input, git, scope, signatures, omissions)?;
+    let mut predicate_omissions = omissions.then(Omissions::default);
     let regular_files = survey.files.len() + survey.errors.len();
     if regular_files == 0 {
         return Err("no regular .rt files to survey".into());
@@ -67,6 +110,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
     let mut files_with_functions = 0;
     for file in survey.files.values() {
         counts.add(&file.counts);
+        if let Some(o) = &mut predicate_omissions {
+            o.add(file);
+        }
         files_with_functions += usize::from(file.counts.analyzed > 0);
         for reason in &file.skipped {
             let reason = reason.split_once(": ").map_or(reason.as_str(), |(_, r)| r);
@@ -89,6 +135,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<u8, String> {
         scanned_files: survey.files.len(),
         files_with_functions,
         counts,
+        predicate_omissions,
         skip_reasons,
         errors: survey.errors,
         symlinks,
@@ -145,6 +192,31 @@ fn render(r: &Report) {
         "{} unmentioned without a postcondition | {} unknown on mutable state or IO",
         c.unmentioned_without_postcondition, c.unknown_state
     );
+    if let Some(o) = &r.predicate_omissions {
+        println!(
+            "Predicate omissions {} | candidates {} | other assignments {} | possible collection edits {}",
+            o.total, o.candidates, o.assignments, o.collection_edits
+        );
+        println!(
+            "Mutable loans {} | shared projections {} | without a direct write {}",
+            o.mutable_loans, o.shared_projections, o.no_local_write
+        );
+        for (path, file) in &r.files {
+            for row in &file.predicate_omissions {
+                if row.assessment.status == Status::Candidate {
+                    let line = row.assessment.source_line.unwrap_or(row.declaration_line);
+                    println!(
+                        "[candidate] {path}:{line}  {}  {}  {}  · {}",
+                        row.function,
+                        row.condition,
+                        row.field,
+                        row.assessment.signal.explanation()
+                    );
+                }
+            }
+        }
+        println!("Check caller needs and control flow. See --omissions --json for every pair.");
+    }
     for (reason, n) in &r.skip_reasons {
         println!("  {n:>6}  {reason}");
     }
