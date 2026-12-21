@@ -19,7 +19,9 @@ impl Scope {
     fn includes(self, path: &Path) -> bool {
         path.extension().is_some_and(|ext| ext == "rt")
             || self.bazel && metadata(path)
-            || self.specs && path.ends_with("specs/Lib.antt")
+            || self.specs
+                && path.extension().is_some_and(|ext| ext == "antt")
+                && path.ancestors().any(|dir| dir.ends_with("specs"))
     }
 }
 

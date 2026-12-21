@@ -841,3 +841,51 @@ fn aliases_cannot_escape_or_chain_or_supply_missing_modules() {
     assert_eq!(v["counts"]["analyzed"], 0);
     assert_eq!(v["scanned_files"], 2);
 }
+
+#[test]
+fn spec_only_edits_reach_unchanged_callers_at_each_revision() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    repo.write("src/lib.rt", include_str!("../examples/ledger/src/lib.rt"));
+    let src = include_str!("../examples/ledger/specs/Lib.antt");
+    let spec = "specs/Lib.antt";
+    repo.write(spec, src);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "baseline"]);
+    let args = [
+        "diff",
+        "--git",
+        "HEAD^",
+        "HEAD",
+        "--specs",
+        "--fail-on",
+        "review",
+    ];
+    repo.write(spec, &format!("-- introduction\n{src}"));
+    repo.git(&["commit", "-qam", "move only"]);
+    repo.run(&args, 0);
+    repo.write(spec, &src.replace("balance ≡ 0", "balance ≡ 1"));
+    repo.git(&["commit", "-qam", "same fields, different constraint"]);
+    repo.write(spec, src);
+    let changed = repo.run(&args, 1);
+    assert!(String::from_utf8(changed.stdout)
+        .unwrap()
+        .contains("referenced record predicate changed"));
+    repo.write(
+        spec,
+        &src.replace("after.id ≡ before.id", "before.id ≡ before.id"),
+    );
+    repo.git(&["commit", "-qam", "remove id guarantee"]);
+    repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--fail-on",
+            "regression",
+        ],
+        1,
+    );
+}

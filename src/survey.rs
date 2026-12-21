@@ -31,6 +31,8 @@ pub struct Signature {
     pub unknown: usize,
     pub state_pairs: usize,
     pub state_referenced: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_unknowns: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -110,6 +112,7 @@ impl Survey {
                 unmentioned: 0,
                 state_pairs: 0,
                 state_referenced: 0,
+                resolved_unknowns: f.resolved_unknowns,
             };
             for (key, evidence) in f.branches.iter().flat_map(|b| &b.fields) {
                 counts.field_outcomes += 1;

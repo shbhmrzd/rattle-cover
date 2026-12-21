@@ -46,7 +46,15 @@ fn raw_prefix(s: &str) -> Option<usize> {
     after.starts_with('"').then_some(rest.len() - after.len())
 }
 
-pub fn lex(mut s: &str) -> Result<Tokens<'_>, String> {
+pub fn lex(s: &str) -> Result<Tokens<'_>, String> {
+    tokenize(s, false)
+}
+
+pub fn spec(s: &str) -> Result<Tokens<'_>, String> {
+    tokenize(s, true)
+}
+
+fn tokenize(mut s: &str, spec: bool) -> Result<Tokens<'_>, String> {
     let mut tokens = Tokens {
         words: vec![],
         lines: vec![],
@@ -109,7 +117,7 @@ pub fn lex(mut s: &str) -> Result<Tokens<'_>, String> {
                         .find(|x: char| !x.is_alphanumeric() && x != '_')
                         .unwrap_or(rest.len())
             } else if c.is_alphanumeric() || c == '_' {
-                s.find(|x: char| !x.is_alphanumeric() && x != '_')
+                s.find(|x: char| !(x.is_alphanumeric() || x == '_' || (spec && x == '\'')))
                     .unwrap_or(s.len())
             } else {
                 c.len_utf8()

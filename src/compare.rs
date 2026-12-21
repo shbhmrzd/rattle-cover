@@ -13,7 +13,7 @@ rattle-cover diff --git BASE HEAD [same options]
 Compare two .rt files, two directories, or two local commits. Git mode reads
 changed files from the entire repository. With --bazel, compare whole
 workspaces and resolve local BUILD.bazel dependencies. With --specs, read
-matching specs/Lib.antt helpers. Use a merge base for a pull request.
+local AnTT helpers and predicates. Use a merge base for a pull request.
 The default only reports changes. 'review' also gates uncertain changes and
 removed outcomes. Exit 1 when the gate triggers, 2 for errors. No proofs run.";
 

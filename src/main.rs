@@ -18,7 +18,7 @@ Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
 --bazel resolves local dependencies from literal BUILD.bazel rules.
---specs reads matching specs/Lib.antt helpers under the supplied directory.
+--specs reads local AnTT helpers and predicates under the supplied directory.
 PATH defaults to the current directory. No compiler or network required.
 --triage ranks gaps and explains review cases. Add --json to see every row.
 --fail-on-priority enables triage and exits 1 for priority gaps only.
@@ -198,6 +198,9 @@ fn render(report: &Report, gaps_only: bool) {
             println!("{}:{}  {}", file.path.display(), f.line, f.name);
             if !f.specs.is_empty() {
                 println!("  Spec: {}", f.specs.join(", "));
+            }
+            for pred in &f.predicates {
+                println!("  {} ({} line {})", pred.name, pred.path, pred.line);
             }
             if let Some(helper) = &f.spec_helper {
                 println!(

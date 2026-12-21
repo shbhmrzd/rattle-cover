@@ -13,7 +13,7 @@ fn report_is_json_and_informational_by_default() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
     assert_eq!(r["summary"]["gaps"], 6);
-    assert_eq!(r["summary"]["functions"], 11);
+    assert_eq!(r["summary"]["functions"], 12);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -93,4 +93,44 @@ fn meter_example_distinguishes_missing_context_from_an_ignored_field() {
     let text = String::from_utf8(linked.stdout).unwrap();
     assert!(text.contains("result.reading unmentioned"));
     assert!(!text.contains("result.units unmentioned"));
+}
+
+#[test]
+fn whole_record_evidence_is_opt_in_and_reported_in_surveys() {
+    let raw = run(&["analyze", "examples/ledger", "--json"]);
+    let scan: serde_json::Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(scan["summary"]["unknown"], 3);
+    let linked = run(&[
+        "analyze",
+        "examples/ledger",
+        "--specs",
+        "--fail-on-gap",
+        "--json",
+    ]);
+    assert_eq!(linked.status.code(), Some(1));
+    let scan: serde_json::Value = serde_json::from_slice(&linked.stdout).unwrap();
+    let f = &scan["files"][0]["functions"][0];
+    assert_eq!(
+        f["predicates"][0],
+        serde_json::json!({"name":"Cleared","line":5,"path":"specs/Lib.antt"})
+    );
+    let fields = &f["branches"][0]["fields"];
+    assert_eq!(fields["book.new.id"], "preserved");
+    assert_eq!(fields["book.new.balance"], "mentioned");
+    assert_eq!(fields["book.new.owner"], "unmentioned");
+    let survey = run(&[
+        "survey",
+        "examples/ledger",
+        "--specs",
+        "--json",
+        "--signatures",
+    ]);
+    assert!(survey.status.success());
+    let r: serde_json::Value = serde_json::from_slice(&survey.stdout).unwrap();
+    let delta = &r["files"]["src/lib.rt"]["signatures"][0]["resolved_unknowns"];
+    assert_eq!(
+        delta,
+        &serde_json::json!({"mentioned":1,"preserved":1,"unmentioned":1})
+    );
+    assert_eq!(delta, &f["resolved_unknowns"]);
 }
