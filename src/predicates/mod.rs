@@ -286,7 +286,7 @@ impl<'a> Catalog<'a> {
             .map(|n| (n, n))
             .collect();
         let mut used = BTreeMap::new();
-        for branch in &mut f.branches {
+        for (ordinal, branch) in f.branches.iter_mut().enumerate() {
             let Some(expansion) = self.branch(file, &inputs, clauses, selectors.first(), branch)
             else {
                 continue;
@@ -303,6 +303,13 @@ impl<'a> Catalog<'a> {
                     continue;
                 }
                 *v = value;
+                if value == Evidence::Unmentioned {
+                    f.hints
+                        .omissions
+                        .entry(ordinal)
+                        .or_default()
+                        .insert(key.clone(), crate::omissions::context(key));
+                }
                 if value == Evidence::Conditional {
                     branch
                         .conditions

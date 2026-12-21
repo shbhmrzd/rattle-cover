@@ -6,6 +6,7 @@ mod helpers;
 mod implication;
 mod lexer;
 mod modules;
+pub mod omissions;
 mod predicates;
 pub use predicates::Predicate;
 pub mod review;
@@ -432,6 +433,7 @@ fn parse_fn<'a>(
     records
         .predicates
         .refine(file, params, &clauses, &mut function);
+    omissions::assess(&mut function, &w[i..end], &tokens.lines[i..end]);
     local.inspect(
         &mut function,
         params,

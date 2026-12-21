@@ -234,10 +234,11 @@ pub fn inventory(
     git_mode: bool,
     scope: Scope,
     signatures: bool,
+    omissions: bool,
 ) -> Result<(rattle_cover::survey::Survey, Vec<String>), String> {
     let (src, aliases, links) = inventory_sources(root, git_mode, scope)?;
     let report =
-        rattle_cover::survey::survey_with_aliases(&src, scope.bazel, &aliases, signatures)?;
+        rattle_cover::survey::survey_detailed(&src, scope.bazel, &aliases, signatures, omissions)?;
     Ok((report, links))
 }
 

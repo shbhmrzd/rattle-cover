@@ -29,12 +29,27 @@ pub enum Signal {
     IoOnly,
     DynamicState,
     InsufficientEvidence,
+    FinalLiteral,
+    FinalLength,
+    FinalSome,
+    ErrorRestore,
+    FieldAssignment,
+    CollectionEdit,
+    MutableLoan,
+    SharedProjection,
+    NoLocalWrite,
 }
 
 impl Signal {
     fn status(self) -> Status {
         match self {
-            Self::GuardedUpdate | Self::ReturnedInput | Self::DerivedCopy => Status::Candidate,
+            Self::GuardedUpdate
+            | Self::ReturnedInput
+            | Self::DerivedCopy
+            | Self::FinalLiteral
+            | Self::FinalSome
+            | Self::FinalLength
+            | Self::ErrorRestore => Status::Candidate,
             Self::CustomCloneReset | Self::AssociatedConstant => Status::Explained,
             _ => Status::Open,
         }
@@ -49,6 +64,15 @@ impl Signal {
             Self::AssociatedConstant => "The clause fixes a scalar member of a trait with no receiver methods. It can describe the implementation independently of the instance.",
             Self::IoOnly => "The contract describes the IO log. What should callers know about the returned value?",
             Self::DynamicState => "Which changes may the trait object expose after this call?",
+            Self::FinalLiteral => "A final assignment sets a literal. Check whether callers need that value on return.",
+            Self::FinalSome => "A final assignment sets Some. Check whether callers rely on the presence of a value.",
+            Self::FinalLength => "A final assignment records a collection length. Check its model and any conversion.",
+            Self::ErrorRestore => "The error exit restores a saved vector. Check whether callers need rollback on Err.",
+            Self::FieldAssignment => "An assignment targets this field. Check paths and subsequent writes.",
+            Self::CollectionEdit => "A method name suggests an edit. Check the receiver and method contract.",
+            Self::MutableLoan => "This path or an ancestor is borrowed mutably. Inspect the callee before inferring a change.",
+            Self::SharedProjection => "This projection crosses a shared input. Check reference identity and interior state separately.",
+            Self::NoLocalWrite => "No direct write detected. Aliases, helper calls and macros can still change state.",
             Self::InsufficientEvidence => "Check what callers need before adding a guarantee.",
         }
     }
@@ -63,7 +87,7 @@ pub struct Assessment {
 }
 
 impl Assessment {
-    fn new(signal: Signal, source_line: Option<usize>) -> Self {
+    pub(crate) fn new(signal: Signal, source_line: Option<usize>) -> Self {
         Self {
             status: signal.status(),
             signal,

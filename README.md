@@ -29,6 +29,19 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Which omissions deserve a closer look?
+
+[Emptying a cart](examples/cart/src/lib.rt) sets its quantity to zero. The [contract](examples/cart/specs/Lib.antt) preserves the owner. If callers rely on an empty cart, consider adding `ensures { cart.new.quantity ≡ 0 }`.
+
+```sh
+rattle-cover survey examples/cart --specs --omissions
+rattle-cover survey --git HEAD --bazel --specs --omissions --json > omissions.json
+```
+
+The first command points to the assignment on line 10. Run the second inside a Rattle repository for every omission exposed by predicate expansion. Text shows candidate exit effects and groups other signals. JSON keeps each field, outcome, signal and any supporting line. [Read the rules and limits](docs/analysis.md#predicate-omissions).
+
+On the pinned upstream tree, v0.15 narrowed [36,630 newly visible omissions](docs/omission-triage.md) to **four candidate guarantees** and 38 other pairs with a visible assignment, possible collection edit or mutable borrow. Helpers and aliases can still affect the remaining fields. The candidates require human review. The raw gap counts and CI policies stay unchanged.
+
 ## Review a pattern match
 
 The [counter example](examples/counter/src/lib.rt) takes an optional value. Its [predicate](examples/counter/specs/Lib.antt) copies the entire counter when there is no request. When a value is supplied, it preserves the owner and sets the value.

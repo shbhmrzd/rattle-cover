@@ -2,7 +2,7 @@ mod compare;
 mod inputs;
 mod inventory;
 use rattle_cover::{
-    review::Status,
+    review::{Signal, Status},
     triage::{Gap, Tier},
     Evidence, Review,
 };
@@ -13,7 +13,8 @@ const HELP: &str =
     "rattle-cover analyze [PATH] [--bazel] [--specs] [--json | --gaps-only] [--triage]
     [--fail-on-gap | --fail-on-priority]
 rattle-cover diff [--git] BEFORE AFTER [--bazel] [--specs] [--json | --markdown] [--fail-on POLICY]
-rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json [--signatures]]
+rattle-cover survey [PATH | --git REV] [--bazel] [--specs [--omissions]] [--json [--signatures]]
+Use survey --specs --omissions to find candidate contract changes.
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
@@ -122,8 +123,21 @@ fn render_triage(t: &Triage, s: &Summary) {
             r.candidate, r.explained, r.open
         );
     }
+    let mut context = 0;
     for row in &t.findings {
         let g = &row.gap;
+        // A missing result field can be constructed in the return
+        // expression without any assignment. Keep those rows visible.
+        if g.field
+            .split_once(".new.")
+            .is_some_and(|(root, _)| !matches!(root, "result" | "io"))
+            && g.assessment.is_some_and(|a| {
+                matches!(a.signal, Signal::SharedProjection | Signal::NoLocalWrite)
+            })
+        {
+            context += 1;
+            continue;
+        }
         if g.tier == Tier::Backlog {
             continue;
         }
@@ -155,6 +169,11 @@ fn render_triage(t: &Triage, s: &Summary) {
         if let Some(clause) = &g.suggestion {
             println!("  If required by callers, consider `{clause}`");
         }
+    }
+    if context != 0 {
+        println!(
+            "Predicate omissions without a direct write grouped here: {context}. See --triage --json for every row."
+        );
     }
     if t.backlog != 0 {
         println!(
