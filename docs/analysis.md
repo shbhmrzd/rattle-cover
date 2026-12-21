@@ -119,15 +119,46 @@ Run `rattle-cover analyze examples/ledger --specs`. The contract passes both ver
 | `book.new.balance` | mentioned | `after.balance ≡ 0` reads the final balance |
 | `book.new.owner` | unmentioned | Neither conjunct refers to the owner |
 
-The predicate pass only refines **unknown** paths under an expanded result or mutable post-state record. It requires a single unconditional outcome and written `ensures` clauses. Direct evidence takes priority. A mention inside a predicate does not establish its meaning. For instance, `length after.items ≡ length before.items` reads the items but does not preserve their contents.
+The predicate pass only refines **unknown** paths under an expanded result or mutable post-state record. It reads written `ensures` clauses for all returns or for individual outcomes selected by a single field. Direct evidence takes priority. A mention inside a predicate does not establish its meaning. For instance, `length after.items ≡ length before.items` reads the items but does not preserve their contents.
 
 - With `--specs`, use a crate or workspace directory containing `src/lib.rt` or `src/main.rt` and `specs/Lib.antt`. Local calls such as `specs.Cleared` can also follow public submodules. The scanner reads regular AnTT files under `specs/` within the snapshot. Symlinked specifications are skipped.
 - Add `--bazel` to resolve explicit `from Rattle.pkg.specs.Check use Valid as P` or `use Rattle.pkg.specs.Check as C` imports in file-level ghost blocks and AnTT modules. The package must match the current target or a direct literal build dependency. Ambiguous names and missing edges remain unresolved.
 - Supported declarations are public single equations returning `Type` with named arguments and record predicates with public fields. The scanner substitutes complete argument paths through conjunctions and nested predicate calls. It recognizes simple unary field selectors on either side of an equality. It assumes well-typed inputs and does no type checking or evaluation.
 - Matching old and new projections of the same argument imply syntactic preservation, in either order. In `new ≡ record old { p.a = value }`, unchanged siblings are preserved if all overrides map to distinct, nonoverlapping paths. The update alone leaves `p.a` unknown.
-- An opaque use of the entire record blocks omission findings for its descendants. Passing a nested record to an opaque predicate protects that subtree. Guarded reads do not establish unconditional references. At least one unconditional observation is required before inferring omissions. Pattern equations, implicit module parameters, multiple outcomes, specification triples and complex arguments can prevent expansion. The pass gives up on recursion beyond 12 levels or 128 calls per function.
+- An opaque use of the entire record blocks omission findings for its descendants. Passing a nested record to an opaque predicate protects that subtree. Guarded reads do not establish unconditional references. At least one unconditional observation is required before inferring omissions. Pattern equations, overlapping selectors, specification triples and complex arguments can prevent expansion. The pass limits recursion and the number of calls it follows.
 
-In analysis JSON, `predicates` gives the source path, name and definition line for the expansion. The optional `resolved_unknowns` counts preserved, mentioned and unmentioned pairs recovered by this pass. Both fields are absent when nothing changed. Predicate bodies stay out of reports. With `diff --specs`, editing a used definition can trigger review even when the caller and its labels are unchanged. Comment and line shifts alone do not trigger this check.
+In analysis JSON, `predicates` gives the source path, name and definition line for the expansion. The optional `resolved_unknowns` counts preserved, mentioned, conditional and unmentioned pairs recovered by this pass. These are totals for the current analysis. To measure changes between releases, compare the same field paths and outcomes. Both fields are absent when nothing changed. Predicate bodies stay out of reports. With `diff --specs`, editing a used definition can trigger review even when the caller and its labels are unchanged. Comment and line shifts alone do not trigger this check.
+
+## Parameterized modules and guards
+
+Run `rattle-cover analyze examples/queue --specs`. The [contract](../examples/queue/src/lib.rt) passes the original queue and the final queue to [`Clears`](../examples/queue/specs/Lib.antt). Its definition is inside an anonymous AnTT module.
+
+```text
+mod _ (before after : Queue) where
+  abbrev pub SameOwner : Type 0
+  SameOwner = after.owner ≡ before.owner
+
+  abbrev pub Clears : Type 0
+  Clears = SameOwner × (Valid before → Valid after)
+```
+
+Here `SameOwner` inherits the exact same two arguments as `Clears`. The scanner reports `q.new.owner` as preserved. The final count and limit are conditional on `Valid q.old`. Callers need that premise to rely on the constraint. A premise alone never establishes preservation.
+
+The same distinction appears in Rattle’s [`hides_counters`](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/codegen/optimizing/passes/simplify/src/steps/reshaping.rt#L58-L63). Its [`Stays` predicate](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/codegen/optimizing/passes/simplify/specs/Bounds/Lent.antt#L38-L39) preserves 59 paths directly. Of the 349 unknowns in v0.11, v0.12 identifies 15 conditional reads, finds no reference to 273 fields and leaves 61 unknown.
+
+### How arguments are bound
+
+- An external call supplies explicit module arguments first, followed by declaration arguments. A nested call inherits only the prefix of binders from shared enclosing blocks in the same file. Sibling blocks do not share arguments just because the parameter names match.
+- Simple implicit groups in braces do not consume positional arguments. The scanner follows named forwarding equations when it can match the complete argument list, including trailing arguments. It also recognizes projected selector results such as `(tables_of w).edges` in equalities.
+- A leaf passed to another predicate counts as a syntactic read. An opaque record argument protects its subtree from omission findings. A complex input can leave a separate, explicit equality usable. Repeated binders, local imports inside anonymous modules, ambiguous definitions, recursion and mismatched argument lists can prevent resolution.
+
+### How to interpret a guard
+
+A supported implication records a normalized premise with actual arguments substituted. This works inside predicates and when an `ensures` condition guards a predicate call. Chained tests and simple fresh quantifiers can qualify the conclusion. The scanner does not prove a premise true. In particular a premise can itself mention a final-state field.
+
+The `conditions` map on a branch lists each recorded guard per conditional field. Stronger direct evidence takes precedence. Where an existing output selector such as `result ≡ false` partitions returns, only that outcome receives the corresponding consequent. Overlapping selectors stay outside this pass. A guard alone cannot expose an unmentioned sibling.
+
+An unresolved higher-order call can still obscure evidence. For a simple fresh lambda binder the scanner protects the paths referenced by its body without inferring the meaning of the callback. Disjunctions, shadowing and unsupported binders can leave entire subtrees unknown. Predicate expansion is bounded to 12 nested levels and 128 calls per outcome. The [field comparison](guard-coverage.md) measures the effect on the pinned upstream sources.
 
 ## Local spec helpers
 
@@ -185,7 +216,7 @@ Unchanged evidence is quiet. Adding an unmentioned field to a new function or ou
 ## Machine-readable output
 
 - `analyze --json` emits schema version 2. Each file has a path, supported functions with branches and field labels, and skipped signatures with reasons. The optional `whole_values` list on a function identifies paths with no internal field analysis. The summary counts `whole_value_outputs` once per function path. It counts unmentioned and unknown field/outcome pairs separately.
-- v0.8 adds the field label `conditional`. The optional branch `conditions` map lists normalized input guards by field. The optional function `spec_helper` contains the helper name and definition line in `specs/Lib.antt`. Consumers with a fixed set of labels should handle `conditional` in both analysis and diff reports.
+- v0.8 adds the field label `conditional`. The optional branch `conditions` map lists normalized guards by field. The optional function `spec_helper` contains the helper name and definition line in `specs/Lib.antt`. Consumers with a fixed set of labels should handle `conditional` in both analysis and diff reports.
 - Optional `abstract_outputs` maps whole-value paths to `model`, `owns`, `impl_trait`, `dyn_trait`, `library`, `foreign` or `io_log`. The optional `trait_members` and `specs` arrays identify returned implementation members and supported spec forms. The summary counts `abstract_outputs` as a subset of whole values, `spec_functions` once per function and `unknown_only_functions` when every field label is unknown. Ghost definitions stay out of JSON.
 - `analyze --triage --json` adds a top-level `triage` object with `priority`, `review` and `backlog` counts and a `findings` array ordered by tier. Each row contains `path`, `function`, `declaration_line`, outcome `line`, `condition`, `field`, `has_postcondition`, `tier` and `reason`. Assignment hints include `write_line` and may have a `suggestion`. The three counts sum to `summary.gaps`. Rust users can call `Function::triage()` for a single function.
 - `triage.review_summary` counts `candidate`, `explained` and `open`. They sum to `triage.review`. Only review rows carry `assessment`, with `status`, `signal` and an optional supporting `source_line` in the same file. Candidates provide the proposed clause in the row's `suggestion` field.

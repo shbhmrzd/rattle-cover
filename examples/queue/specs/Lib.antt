@@ -1,0 +1,13 @@
+from Prim.Native.Nat use ◌≤◌
+from Rattle.queue.types use Queue
+from std.Path use ◌≡◌
+
+abbrev pub Valid : Queue → Type 0
+Valid q = q.count ≤ q.limit
+
+mod _ (before after : Queue) where
+  abbrev pub SameOwner : Type 0
+  SameOwner = after.owner ≡ before.owner
+
+  abbrev pub Clears : Type 0
+  Clears = SameOwner × (Valid before → Valid after)

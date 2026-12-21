@@ -183,6 +183,61 @@ fn record<'a>(
     Some((params, terms))
 }
 
+// An anonymous module exports names into the containing file. Within
+// it, each declaration sees the prefix of arguments bound by its lexical
+// ancestors. A same-spelled binder in a sibling block is unrelated.
+#[derive(Clone, Default)]
+struct Context<'a> {
+    captures: Vec<(usize, &'a str)>,
+    hidden: BTreeSet<&'a str>,
+    header: Vec<&'a str>,
+    depth: usize,
+}
+
+impl<'a> Context<'a> {
+    fn enter(&self, row: &Row<'a>) -> Option<Self> {
+        let ["mod", "_", mut_args @ .., "where"] = row.words.as_slice() else {
+            return None;
+        };
+        if self.depth >= 12 || mut_args.is_empty() || !balanced(mut_args) {
+            return None;
+        }
+        let mut ctx = self.clone();
+        ctx.depth += 1;
+        ctx.header.extend(&row.words);
+        let mut args = mut_args;
+        let mut names: BTreeSet<_> = ctx
+            .captures
+            .iter()
+            .map(|(_, name)| *name)
+            .chain(ctx.hidden.iter().copied())
+            .collect();
+        while !args.is_empty() {
+            if !matches!(args[0], "(" | "{") {
+                return None;
+            }
+            let end = next(args, 0);
+            let vars = &args[1..end - 1];
+            let colon = vars.iter().position(|s| *s == ":")?;
+            if colon == 0 || vars.len() <= colon + 1 {
+                return None;
+            }
+            for &name in &vars[..colon] {
+                if !ident(name) || !names.insert(name) || names.len() > 32 {
+                    return None;
+                }
+                if args[0] == "(" {
+                    ctx.captures.push((row.line, name))
+                } else {
+                    ctx.hidden.insert(name);
+                }
+            }
+            args = &args[end..];
+        }
+        Some(ctx)
+    }
+}
+
 pub(super) fn parse<'a>(
     path: &str,
     src: &'a str,
@@ -190,9 +245,49 @@ pub(super) fn parse<'a>(
     deps: &Dependencies,
 ) -> Option<Module<'a>> {
     let rows = rows(src)?;
+    let mut module = Module::default();
+    let mut seen = BTreeSet::new();
+    collect(
+        &rows,
+        &Context::default(),
+        &mut module,
+        &mut seen,
+        path,
+        root,
+        deps,
+    );
+    Some(module)
+}
+
+fn collect<'a>(
+    rows: &[Row<'a>],
+    ctx: &Context<'a>,
+    module: &mut Module<'a>,
+    seen: &mut BTreeSet<&'a str>,
+    path: &str,
+    root: &str,
+    deps: &Dependencies,
+) {
+    let Some(indent) = rows.iter().map(|r| r.indent).min() else {
+        return;
+    };
+    if ctx.depth == 0 && indent != 0 {
+        return;
+    }
+    if ctx.depth > 0
+        && rows.iter().any(|r| {
+            r.indent == indent
+                && matches!(
+                    r.words.as_slice(),
+                    ["use" | "from", ..] | ["pub", "use" | "from", ..]
+                )
+        })
+    {
+        return;
+    }
     let mut declarations = BTreeMap::<_, usize>::new();
     let mut top = vec![];
-    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.indent == 0) {
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.indent == indent) {
         top.push(i);
         let words = r.words.strip_prefix(&["abbrev"]).unwrap_or(&r.words);
         let words = words.strip_prefix(&["pub"]).unwrap_or(words);
@@ -202,8 +297,16 @@ pub(super) fn parse<'a>(
         };
         *declarations.entry(name).or_default() += 1;
     }
+    for &name in declarations.keys() {
+        if !seen.insert(name) {
+            module.defs.remove(name);
+            module.ambiguous.insert(name);
+        }
+        if !ctx.captures.is_empty() {
+            module.implicit.insert(name);
+        }
+    }
     top.push(rows.len());
-    let mut module = Module::default();
     for (i, range) in top.windows(2).enumerate() {
         let block = &rows[range[0]..range[1]];
         let first = &block[0];
@@ -211,15 +314,23 @@ pub(super) fn parse<'a>(
             .words
             .strip_prefix(&["abbrev"])
             .unwrap_or(&first.words);
+        if words.starts_with(&["mod", "_"]) {
+            if let Some(child) = ctx.enter(first) {
+                collect(&block[1..], &child, module, seen, path, root, deps);
+            }
+            continue;
+        }
         if let ["pub", "mod", child] = words {
-            module.children.insert(*child);
+            if ctx.depth == 0 {
+                module.children.insert(*child);
+            }
             continue;
         }
         if matches!(words, ["from" | "use", ..] | ["pub", "from" | "use", ..]) {
             import(&joined(block), root, deps, &mut module.imports);
             continue;
         }
-        let (name, params, terms, source, accessor) = match words {
+        let (name, params, terms, source, accessor, forward) = match words {
             ["pub", "record", name, rest @ ..] if declarations.get(name) == Some(&1) => {
                 let Some(start) = block.iter().position(|r| r.words.last() == Some(&"where"))
                 else {
@@ -230,7 +341,7 @@ pub(super) fn parse<'a>(
                 let Some((params, terms)) = record(&header, &block[start + 1..]) else {
                     continue;
                 };
-                (*name, params, terms, joined(block), false)
+                (*name, params, terms, joined(block), false, 0)
             }
             ["pub", name, ":", ..] if declarations.get(name) == Some(&2) => {
                 let Some(&end) = top.get(i + 2) else { continue };
@@ -247,29 +358,46 @@ pub(super) fn parse<'a>(
                 let ty = &header[sig + 1..];
                 // A plain selector is useful on the two sides of an equality.
                 // Never treat a value-producing helper as a predicate.
-                let accessor = matches!(ty,[input,"→",output] if ident(input)&&ident(output))
+                let accessor = ty.iter().filter(|t| **t == "→").count() == 1
+                    && !ty.contains(&"Type")
+                    && ty.iter().all(|t| ident(t) || *t == "→")
                     && vars.len() == 1
                     && eq.get(at + 1) == vars.first()
                     && eq.get(at + 2) == Some(&".")
                     && super::path(&eq[at + 1..], None)
                         .is_some_and(|(_, n)| n == eq.len() - at - 1);
-                if !accessor && arity(ty) != Some(vars.len()) {
-                    continue;
-                }
+                let forward = if accessor {
+                    if !ctx.captures.is_empty() {
+                        continue;
+                    }
+                    0
+                } else {
+                    let Some(n) = arity(ty).and_then(|n| n.checked_sub(vars.len())) else {
+                        continue;
+                    };
+                    // Only a named application may forward trailing arguments.
+                    if n > 0 && !eq.get(at + 1).is_some_and(|s| ident(s)) {
+                        continue;
+                    }
+                    n
+                };
                 (
                     *name,
                     vars.to_vec(),
                     vec![eq[at + 1..].to_vec()],
                     joined(&rows[range[0]..end]),
                     accessor,
+                    forward,
                 )
             }
             _ => continue,
         };
-        let mut unique = BTreeSet::new();
+        let mut unique = ctx.hidden.clone();
+        let params: Vec<_> = ctx.captures.iter().map(|(_, v)| *v).chain(params).collect();
         if !ident(name)
-            || params.is_empty()
-            || params.len() > 32
+            || module.ambiguous.contains(name)
+            || params.len() + forward == 0
+            || params.len() + forward > 32
             || !params.iter().all(|p| ident(p) && unique.insert(*p))
             || !terms
                 .iter()
@@ -281,7 +409,7 @@ pub(super) fn parse<'a>(
             path: path.to_owned(),
             name: name.to_owned(),
             line: first.line,
-            definition: source.join(" ").into(),
+            definition: [ctx.header.as_slice(), &source].concat().join(" ").into(),
         };
         module.defs.insert(
             name,
@@ -289,9 +417,10 @@ pub(super) fn parse<'a>(
                 params,
                 terms,
                 origin,
+                captures: ctx.captures.clone(),
                 accessor,
+                forward,
             },
         );
     }
-    Some(module)
 }

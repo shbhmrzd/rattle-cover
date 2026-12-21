@@ -13,7 +13,7 @@ fn report_is_json_and_informational_by_default() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
     assert_eq!(r["summary"]["gaps"], 6);
-    assert_eq!(r["summary"]["functions"], 12);
+    assert_eq!(r["summary"]["functions"], 13);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -133,4 +133,29 @@ fn whole_record_evidence_is_opt_in_and_reported_in_surveys() {
         &serde_json::json!({"mentioned":1,"preserved":1,"unmentioned":1})
     );
     assert_eq!(delta, &f["resolved_unknowns"]);
+}
+
+#[test]
+fn queue_prints_the_bound_guard_and_reports_conditional_counts_separately() {
+    let report = run(&["analyze", "examples/queue", "--specs", "--fail-on-gap"]);
+    assert!(report.status.success());
+    let text = String::from_utf8(report.stdout).unwrap();
+    assert_eq!(text.matches("when Valid q.old").count(), 2);
+    assert!(text.contains("SameOwner"));
+    let survey = run(&[
+        "survey",
+        "examples/queue",
+        "--specs",
+        "--json",
+        "--signatures",
+    ]);
+    let v: serde_json::Value = serde_json::from_slice(&survey.stdout).unwrap();
+    let sig = &v["files"]["src/lib.rt"]["signatures"][0];
+    assert_eq!(
+        sig["resolved_unknowns"],
+        serde_json::json!({"preserved":1,"conditional":2})
+    );
+    assert_eq!(sig["state_referenced"], 1);
+    assert_eq!(sig["conditional"], 2);
+    assert_eq!(sig["unknown"], 0);
 }

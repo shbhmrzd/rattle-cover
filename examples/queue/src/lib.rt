@@ -1,0 +1,12 @@
+// Clearing a queue preserves the owner and restores a valid count.
+pub struct Queue {
+    pub owner: u64,
+    pub count: u64,
+    pub limit: u64,
+}
+
+pub fn clear(q: &mut Queue)
+    ensures { specs.Clears q.old q.new }
+{
+    q.count = 0;
+}

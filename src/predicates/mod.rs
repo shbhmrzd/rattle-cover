@@ -1,5 +1,6 @@
 //! Trace explicit post-state projections through local AnTT predicates.
 //! A whole record passed to an opaque call stays unknown on that subtree.
+mod guard;
 mod parse;
 
 use crate::{
@@ -42,6 +43,8 @@ struct Definition<'a> {
     terms: Vec<Vec<&'a str>>,
     origin: Predicate,
     accessor: bool,
+    captures: Vec<(usize, &'a str)>,
+    forward: usize,
 }
 
 enum Import<'a> {
@@ -54,6 +57,8 @@ struct Module<'a> {
     defs: BTreeMap<&'a str, Definition<'a>>,
     imports: Imports<'a>,
     children: BTreeSet<&'a str>,
+    implicit: BTreeSet<&'a str>,
+    ambiguous: BTreeSet<&'a str>,
 }
 
 struct Scope<'a> {
@@ -212,59 +217,137 @@ impl<'a> Catalog<'a> {
         }
     }
 
-    pub fn refine(&self, file: &str, clauses: &[(usize, Words)], f: &mut Function) {
+    pub fn refine(&self, file: &str, params: Words, clauses: &[(usize, Words)], f: &mut Function) {
         let Some(scope) = self.scopes.get(file) else {
             return;
         };
-        let [branch] = &mut f.branches[..] else {
-            return;
-        };
         if !f.specs.is_empty()
-            || branch.condition != "all returns"
-            || !branch.fields.values().any(|v| *v == Evidence::Unknown)
+            || !f
+                .branches
+                .iter()
+                .any(|b| b.fields.values().any(|v| *v == Evidence::Unknown))
         {
             return;
         }
+        let selectors: BTreeSet<_> = f
+            .branches
+            .iter()
+            .filter_map(|b| b.condition.split_once(" ≡ ").map(|(p, _)| p.to_owned()))
+            .collect();
+        if selectors.len() > 1 {
+            return;
+        }
+        let inputs: Env = crate::shapes::parts(params)
+            .filter_map(crate::spec::parameter)
+            .chain(["result"])
+            .map(|n| (n, n))
+            .collect();
+        let mut used = BTreeMap::new();
+        for branch in &mut f.branches {
+            let Some(expansion) = self.branch(scope, &inputs, clauses, selectors.first(), branch)
+            else {
+                continue;
+            };
+            let mut changed = false;
+            for (key, v) in &mut branch.fields {
+                if *v != Evidence::Unknown {
+                    continue;
+                }
+                let Some(&value) = expansion.reads.get(key) else {
+                    continue;
+                };
+                if value == Evidence::Unknown {
+                    continue;
+                }
+                *v = value;
+                if value == Evidence::Conditional {
+                    branch
+                        .conditions
+                        .insert(key.clone(), expansion.conditions[key].clone());
+                }
+                *f.resolved_unknowns.entry(v.label().to_owned()).or_default() += 1;
+                changed = true;
+            }
+            if changed {
+                used.extend(expansion.used);
+            }
+        }
+        f.predicates = used.into_values().collect();
+    }
+
+    fn branch(
+        &self,
+        scope: &Scope,
+        inputs: &Env,
+        clauses: &[(usize, Words)],
+        selector: Option<&String>,
+        branch: &crate::Branch,
+    ) -> Option<Expansion> {
         let mut expansion = Expansion::default();
         let mut untouched = vec![];
         let mut roots = BTreeSet::new();
         for &(_, clause) in clauses {
+            let mut clause = outer(clause);
+            if let Some(at) = find_top(clause, "→") {
+                let test = outer(&clause[..at]);
+                if let [left @ .., "≡", v] = test {
+                    let key = outer(left).join("");
+                    if selector == Some(&key)
+                        && (matches!(*v, "true" | "false") || v.bytes().all(|c| c.is_ascii_digit()))
+                    {
+                        if branch.condition != format!("{key} ≡ {v}") {
+                            continue;
+                        }
+                        clause = outer(&clause[at + 1..]);
+                    }
+                }
+            }
             for term in conjuncts(clause) {
-                let Some((def, args)) = self
-                    .direct(scope, term)
-                    .and_then(|(d, w)| Some((d, arguments(w, None, &branch.fields)?)))
-                else {
-                    untouched.push(term);
-                    continue;
-                };
-                let candidates: Vec<_> = args
-                    .iter()
-                    .filter(|path| {
-                        let mut parts = path.split('.');
-                        let output = parts.next() == Some("result") || parts.next() == Some("new");
-                        output
-                            && !branch.fields.contains_key(*path)
-                            && branch
-                                .fields
-                                .iter()
-                                .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, path))
-                    })
-                    .collect();
-                if def.accessor || candidates.is_empty() || args.len() != def.params.len() {
-                    untouched.push(term);
-                    continue;
+                let mut body = term;
+                if let Some(test) = guard::implication(term, inputs) {
+                    untouched.extend(test.premises);
+                    expansion.under.push(test.display);
+                    body = test.conclusion;
                 }
-                if self
-                    .expand(def, &args, &mut expansion, &branch.fields, 0)
-                    .is_none()
-                {
-                    return;
+                for term in conjuncts(body) {
+                    let Some((def, args)) = self
+                        .direct(scope, term)
+                        .and_then(|(d, w)| Some((d, arguments(w, None, &branch.fields)?)))
+                    else {
+                        untouched.push(term);
+                        continue;
+                    };
+                    let candidates: Vec<_> = args
+                        .iter()
+                        .filter(|path| {
+                            let mut parts = path.split('.');
+                            let output =
+                                parts.next() == Some("result") || parts.next() == Some("new");
+                            output
+                                && !branch.fields.contains_key(*path)
+                                && branch
+                                    .fields
+                                    .iter()
+                                    .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, path))
+                        })
+                        .collect();
+                    if def.accessor || candidates.is_empty() || args.len() != def.arity() {
+                        untouched.push(term);
+                        continue;
+                    }
+                    // An argument we cannot substitute must not cause
+                    // omissions, even if another argument can be resolved.
+                    if args.iter().any(|a| a == "#opaque") {
+                        untouched.push(term);
+                    }
+                    self.expand(def, &args, &mut expansion, &branch.fields, 0)?;
+                    roots.extend(candidates.into_iter().cloned());
                 }
-                roots.extend(candidates.into_iter().cloned());
+                expansion.under.clear();
             }
         }
         if roots.is_empty() {
-            return;
+            return None;
         }
         let mut refined: Fields = branch
             .fields
@@ -273,7 +356,19 @@ impl<'a> Catalog<'a> {
             .collect();
         for term in untouched {
             references(&mut refined, term, Evidence::Unknown);
-            if term.contains(&"λ") {
+            // Do not interpret a higher-order call's semantics. For a single
+            // fresh lambda binder, restrict its impact to the paths passed
+            // into the body. The dot after the binder is not a projection.
+            if let Some(at) = term.iter().position(|t| *t == "λ") {
+                if let [name, ".", tail @ ..] = &term[at + 1..] {
+                    if (ident(name) || *name == "_")
+                        && !inputs.contains_key(name)
+                        && !tail.contains(&"λ")
+                    {
+                        references(&mut refined, tail, Evidence::Unknown);
+                        continue;
+                    }
+                }
                 for root in &roots {
                     if term.contains(&root.split('.').next().unwrap()) {
                         mark_tree(&mut refined, root, Evidence::Unknown);
@@ -282,38 +377,59 @@ impl<'a> Catalog<'a> {
             }
         }
         let mut observed = BTreeSet::new();
+        let mut conditions = crate::implication::Conditions::new();
         for (path, value) in expansion.reads {
-            if refined.contains_key(&path) || refined.keys().any(|key| in_tree(key, &path)) {
-                let label = if value == Evidence::Mentioned && !refined.contains_key(&path) {
-                    Evidence::Unknown
+            if refined.keys().any(|key| in_tree(key, &path)) {
+                let leaf = refined.contains_key(&path);
+                // Only a guarded equality on a whole record distributes
+                // to its leaves. An opaque call under another guard cannot
+                // supply an alternative condition for those leaves.
+                let guards = if leaf {
+                    expansion.conditions.get(&path)
                 } else {
-                    value
+                    expansion.copies.get(&path)
+                };
+                let label = match value {
+                    Evidence::Mentioned | Evidence::Conditional if !leaf => {
+                        if guards.is_some() {
+                            Evidence::Conditional
+                        } else {
+                            Evidence::Unknown
+                        }
+                    }
+                    _ => value,
                 };
                 mark_tree(&mut refined, &path, label);
-                if value != Evidence::Unknown {
+                if label == Evidence::Conditional {
+                    let guards = guards?;
+                    for key in refined.keys().filter(|k| in_tree(k, &path)) {
+                        conditions
+                            .entry(key.clone())
+                            .or_default()
+                            .extend(guards.iter().cloned());
+                    }
+                }
+                if value > Evidence::Conditional {
                     observed.extend(roots.iter().filter(|r| in_tree(&path, r)).cloned());
                 }
             } else if let Some((_, v)) = refined.iter_mut().find(|(k, _)| in_tree(&path, k)) {
                 *v = (*v).max(Evidence::Unknown);
             } else if let Some(root) = roots.iter().find(|r| in_tree(&path, r)) {
-                // The projected field was not part of the tracked layout.
                 mark_tree(&mut refined, root, Evidence::Unknown);
             }
         }
-        for (key, v) in &mut branch.fields {
-            if *v == Evidence::Unknown
-                && refined[key] != Evidence::Unknown
-                && observed.iter().any(|r| in_tree(key, r))
-            {
-                *v = refined[key];
-                *f.resolved_unknowns.entry(v.label().to_owned()).or_default() += 1;
-            }
-        }
-        if !f.resolved_unknowns.is_empty() {
-            f.predicates = expansion.used.into_values().collect();
-        }
+        refined.retain(|key, value| {
+            roots.iter().any(|r| in_tree(key, r))
+                && (*value != Evidence::Unmentioned || observed.iter().any(|r| in_tree(key, r)))
+        });
+        expansion.conditions = conditions;
+        expansion.reads = refined;
+        Some(expansion)
     }
 
+    // A call written inside an anonymous module already has the
+    // arguments from its common lexical prefix. Other modules, including
+    // sibling blocks with identical parameter names, require explicit args.
     fn expand(
         &self,
         def: &Definition,
@@ -322,70 +438,193 @@ impl<'a> Catalog<'a> {
         fields: &Fields,
         depth: usize,
     ) -> Option<()> {
-        if depth >= 12 || out.calls >= 128 || args.len() != def.params.len() {
+        if depth >= 12 || out.calls >= 128 || args.len() != def.arity() {
             return None;
         }
         out.calls += 1;
-        let src = &def.origin;
-        out.note(src);
+        out.note(&def.origin);
         let env: Env = def
             .params
             .iter()
             .copied()
             .zip(args.iter().map(String::as_str))
             .collect();
+        let frame = Frame {
+            def,
+            env,
+            forwarded: &args[def.params.len()..],
+        };
         for expr in &def.terms {
-            for term in conjuncts(expr) {
-                term.first()?;
-                if let Some((inner, tail)) =
-                    self.nested(src, &env, term).filter(|(d, _)| !d.accessor)
-                {
-                    if let Some(actual) = arguments(tail, Some(&env), fields) {
-                        self.expand(inner, &actual, out, fields, depth + 1)?;
-                        continue;
-                    }
+            if def.forward > 0 {
+                self.term(&frame, outer(expr), out, fields, depth)?;
+            } else {
+                for term in conjuncts(expr) {
+                    self.term(&frame, term, out, fields, depth)?;
                 }
-                // Only substitute a fully applied selector as a complete
-                // side of equality. A higher-order use can read more.
-                if let Some(at) = find_top(term, "≡") {
-                    let projection = |expr: Words| {
-                        let w = outer(expr);
-                        let (p, n) = path(w, Some(&env))?;
-                        if n == w.len() {
-                            return Some((p, None));
-                        }
-                        let (selector, rest) =
-                            self.nested(src, &env, w).filter(|(d, _)| d.accessor)?;
-                        let arg = outer(rest);
-                        let (actual, n) = path(arg, Some(&env))?;
-                        if n != arg.len() {
-                            return None;
-                        }
-                        let formal = Env::from([(selector.params[0], actual.as_str())]);
-                        let (field, _) = path(&selector.terms[0], Some(&formal))?;
-                        Some((field, Some(&selector.origin)))
-                    };
-                    if let (Some((a, sa)), Some((b, sb))) =
-                        (projection(&term[..at]), projection(&term[at + 1..]))
-                    {
-                        for origin in [sa, sb].into_iter().flatten() {
-                            out.note(origin)
-                        }
-                        for (new, old) in [(&a, &b), (&b, &a)] {
-                            let read = if preserved(new, old) {
-                                Evidence::Preserved
-                            } else {
-                                Evidence::Mentioned
-                            };
-                            out.read(new.to_owned(), read);
-                        }
-                        continue;
-                    }
-                }
-                out.inspect(term, &env, fields)?;
             }
         }
         Some(())
+    }
+
+    fn term(
+        &self,
+        frame: &Frame,
+        term: Words,
+        out: &mut Expansion,
+        fields: &Fields,
+        depth: usize,
+    ) -> Option<()> {
+        let def = frame.def;
+        let src = &def.origin;
+        let env = &frame.env;
+        term.first()?;
+        if depth >= 12 {
+            return None;
+        }
+        if def.forward == 0 && term.contains(&"→") {
+            if let Some(test) = guard::implication(term, env) {
+                for premise in test.premises {
+                    // A test of a field is not evidence for the conclusion.
+                    self.protect_implicit(frame, premise, out);
+                    out.protect_paths(premise, env)?;
+                }
+                out.under.push(test.display);
+                for nested in conjuncts(test.conclusion) {
+                    self.term(frame, nested, out, fields, depth + 1)?;
+                }
+                out.under.pop();
+                return Some(());
+            }
+        }
+        if let Some((inner, tail)) = self.nested(src, env, term).filter(|(d, _)| !d.accessor) {
+            if let Some(mut actual) = arguments(tail, Some(env), fields) {
+                let common = if inner.origin.path == src.path {
+                    def.captures
+                        .iter()
+                        .zip(&inner.captures)
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                } else {
+                    0
+                };
+                let mut full: Vec<_> = def.params[..common]
+                    .iter()
+                    .map(|k| env[k].to_owned())
+                    .collect();
+                full.append(&mut actual);
+                full.extend_from_slice(frame.forwarded);
+                if full.len() == inner.arity() {
+                    self.protect_implicit(frame, tail, out);
+                    // A projected leaf is visibly read at this call site,
+                    // even when its callee uses the value only under a guard.
+                    // Passing a record does not read all its descendants.
+                    for p in &full[common..full.len() - frame.forwarded.len()] {
+                        if fields.contains_key(p) {
+                            out.read(p.clone(), Evidence::Mentioned);
+                        }
+                    }
+                    return self.expand(inner, &full, out, fields, depth + 1);
+                }
+                // Do not guess at a partial application.
+                out.protect_paths(term, env)?;
+                self.protect_implicit(frame, term, out);
+                for p in frame.forwarded {
+                    out.read(p.clone(), Evidence::Unknown);
+                }
+                return Some(());
+            }
+        }
+        self.protect_implicit(frame, term, out);
+        if !frame.forwarded.is_empty() {
+            // An opaque function still receives every forwarded argument.
+            for p in frame.forwarded {
+                out.read(p.clone(), Evidence::Unknown);
+            }
+            if arguments(term, Some(env), fields).is_none() {
+                out.protect(term, env);
+                return Some(());
+            }
+        }
+        if let Some(at) = find_top(term, "≡") {
+            if let (Some((a, sa)), Some((b, sb))) = (
+                self.projection(frame, &term[..at]),
+                self.projection(frame, &term[at + 1..]),
+            ) {
+                for origin in [sa, sb].into_iter().flatten() {
+                    out.note(origin)
+                }
+                for (new, old) in [(&a, &b), (&b, &a)] {
+                    let read = if preserved(new, old) {
+                        Evidence::Preserved
+                    } else {
+                        Evidence::Mentioned
+                    };
+                    out.read(new.to_owned(), read);
+                }
+                return Some(());
+            }
+        }
+        out.inspect(term, env, fields)
+    }
+
+    fn protect_implicit(&self, frame: &Frame, w: Words, out: &mut Expansion) {
+        // A bare local name may close over any module parameter, including
+        // private helpers and equations we cannot parse.
+        let m = &self.specs[&frame.def.origin.path];
+        if w.iter().any(|t| m.implicit.contains(t)) {
+            for (_, name) in &frame.def.captures {
+                out.read(frame.env[name].to_owned(), Evidence::Unknown);
+            }
+        }
+    }
+
+    // A complete equality side may project through a named selector,
+    // including a suffix such as (tables_of w').edges.
+    fn projection(&self, frame: &Frame, expr: Words) -> Option<(String, Option<&Predicate>)> {
+        let w = outer(expr);
+        let env = &frame.env;
+        if let Some((p, n)) = path(w, Some(env)) {
+            if n == w.len() {
+                return Some((p, None));
+            }
+        }
+        let (call, suffix) = if w.first() == Some(&"(") {
+            let end = next(w, 0);
+            (outer(&w[..end]), &w[end..])
+        } else {
+            (w, &w[w.len()..])
+        };
+        let (selector, rest) = self
+            .nested(&frame.def.origin, env, call)
+            .filter(|(d, _)| d.accessor)?;
+        let arg = outer(rest);
+        let (actual, n) = path(arg, Some(env))?;
+        if n != arg.len() {
+            return None;
+        }
+        let formal = Env::from([(selector.params[0], actual.as_str())]);
+        let (mut field, _) = path(&selector.terms[0], Some(&formal))?;
+        for pair in suffix.chunks(2) {
+            let [".", name] = pair else { return None };
+            if !ident(name) {
+                return None;
+            }
+            field.push('.');
+            field.push_str(name);
+        }
+        Some((field, Some(&selector.origin)))
+    }
+}
+
+struct Frame<'a> {
+    def: &'a Definition<'a>,
+    env: Env<'a>,
+    forwarded: &'a [String],
+}
+
+impl Definition<'_> {
+    fn arity(&self) -> usize {
+        self.params.len() + self.forward
     }
 }
 
@@ -432,6 +671,16 @@ fn path(w: Words, env: Option<&Env>) -> Option<(String, usize)> {
         value.push('.');
         value.push_str(field);
         end += 2;
+        // The model of a tuple struct projects field-0, field-1, ...
+        if *field == "field" {
+            if let ["-", index, ..] = &w[end..] {
+                if index.bytes().all(|c| c.is_ascii_digit()) {
+                    value.push('-');
+                    value.push_str(index);
+                    end += 2;
+                }
+            }
+        }
     }
     Some((value, end))
 }
@@ -447,20 +696,35 @@ fn arguments(mut w: Words, env: Option<&Env>, fields: &Fields) -> Option<Vec<Str
             if let Some((p, _)) = path(inner, env).filter(|(_, n)| *n == inner.len()) {
                 args.push(p);
             } else {
-                if inner.is_empty()
-                    || inner.iter().any(|t| match env {
-                        Some(e) => e.contains_key(t),
-                        None => {
-                            *t == "result" || fields.keys().any(|k| k.split('.').next() == Some(t))
-                        }
-                    })
-                {
+                if inner.is_empty() {
                     return None;
                 }
-                args.push("#".to_owned());
+                if let Some(e) = env {
+                    if inner.iter().any(|t| e.contains_key(t)) {
+                        return None;
+                    }
+                    args.push("#".into());
+                } else if inner.iter().any(|t| {
+                    *t == "result" || fields.keys().any(|k| k.split('.').next() == Some(t))
+                }) {
+                    if inner.iter().any(|s| {
+                        matches!(*s, "λ" | "→" | "⊎" | ":" | "let" | "match" | "record" | "=")
+                    }) {
+                        return None;
+                    }
+                    args.push("#opaque".into());
+                } else {
+                    args.push("#".into());
+                }
             }
             w = &w[end..];
             continue;
+        }
+        if matches!(
+            w[0],
+            "λ" | "let" | "where" | "match" | "record" | "if" | "case"
+        ) {
+            return None;
         }
         let (arg, n) = path(w, env)?;
         args.push(arg);
@@ -471,6 +735,9 @@ fn arguments(mut w: Words, env: Option<&Env>, fields: &Fields) -> Option<Vec<Str
 
 #[derive(Default)]
 struct Expansion {
+    under: Vec<String>,
+    copies: crate::implication::Conditions,
+    conditions: crate::implication::Conditions,
     calls: usize,
     reads: Fields,
     used: BTreeMap<(String, String), Predicate>,
@@ -482,7 +749,40 @@ impl Expansion {
             .entry((src.path.clone(), src.name.clone()))
             .or_insert_with(|| src.clone());
     }
-    fn read(&mut self, path: String, evidence: Evidence) {
+    // Only use on a validated premise or a simple application with no
+    // lexical binders. A test of p.flag cannot hide a sibling omission.
+    fn protect_paths(&mut self, w: Words, env: &Env) -> Option<()> {
+        for (i, t) in w.iter().enumerate() {
+            if env.contains_key(t) && (i == 0 || w[i - 1] != ".") {
+                let (p, _) = path(&w[i..], Some(env))?;
+                self.read(p, Evidence::Unknown);
+            }
+        }
+        Some(())
+    }
+
+    fn protect(&mut self, w: Words, env: &Env) {
+        for t in w {
+            if let Some(&actual) = env.get(t) {
+                self.read(actual.to_owned(), Evidence::Unknown);
+            }
+        }
+    }
+
+    fn read(&mut self, path: String, mut evidence: Evidence) {
+        if !self.under.is_empty() && evidence > Evidence::Unknown {
+            if evidence == Evidence::Preserved {
+                self.copies
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(self.under.join(" → "));
+            }
+            self.conditions
+                .entry(path.clone())
+                .or_default()
+                .insert(self.under.join(" → "));
+            evidence = Evidence::Conditional;
+        }
         let label = self.reads.entry(path).or_insert(Evidence::Unmentioned);
         *label = (*label).max(evidence);
     }
@@ -525,7 +825,7 @@ impl Expansion {
         }
         for key in fields.keys() {
             if in_tree(key, &new) && !overrides.iter().any(|p| in_tree(key, p)) {
-                self.reads.insert(key.clone(), Evidence::Preserved);
+                self.read(key.clone(), Evidence::Preserved);
             }
         }
         Some(())
@@ -552,13 +852,7 @@ impl Expansion {
             )
         });
         if opaque {
-            for t in w {
-                if let Some(&actual) = env.get(t) {
-                    self.reads
-                        .entry(actual.to_owned())
-                        .or_insert(Evidence::Unknown);
-                }
-            }
+            self.protect(w, env);
             if w.contains(&"record") {
                 self.copied(w, env, fields);
             }

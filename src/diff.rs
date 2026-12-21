@@ -180,7 +180,7 @@ impl Diff {
                     let change = if lost.is_empty() {
                         classify(left, right)
                     } else {
-                        Some((Level::Regression, "input condition removed or changed"))
+                        Some((Level::Regression, "guard removed or changed"))
                     };
                     if let Some((level, reason)) = change {
                         self.add(Finding {
