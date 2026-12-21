@@ -59,6 +59,7 @@ struct Module<'a> {
     children: BTreeSet<&'a str>,
     implicit: BTreeSet<&'a str>,
     ambiguous: BTreeSet<&'a str>,
+    exports: BTreeSet<&'a str>,
 }
 
 struct Scope<'a> {
@@ -141,6 +142,15 @@ impl<'a> Catalog<'a> {
     }
 
     fn definition(&self, path: &str, name: &str) -> Option<&Definition<'a>> {
+        self.exported(path, name, 0)
+    }
+
+    // Every hop must be an unambiguous public member in the declared
+    // module tree. Cycles and private imports cannot grant visibility.
+    fn exported(&self, path: &str, name: &str, depth: usize) -> Option<&Definition<'a>> {
+        if depth >= 12 {
+            return None;
+        }
         let (dir, tail) = path.rsplit_once("specs/")?;
         let mut parent = format!("{dir}specs/Lib.antt");
         if tail != "Lib.antt" {
@@ -152,8 +162,15 @@ impl<'a> Catalog<'a> {
             }
         }
         let m = self.specs.get(path)?;
-        if m.imports.contains_key(name) {
-            return None;
+        if let Some(link) = m.imports.get(name) {
+            if !m.exports.contains(name) || m.defs.contains_key(name) || m.ambiguous.contains(name)
+            {
+                return None;
+            }
+            let Import::Member(target, decl) = link.as_ref()? else {
+                return None;
+            };
+            return self.exported(target, decl, depth + 1);
         }
         m.defs.get(name)
     }

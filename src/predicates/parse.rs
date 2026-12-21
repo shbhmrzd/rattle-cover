@@ -327,7 +327,13 @@ fn collect<'a>(
             continue;
         }
         if matches!(words, ["from" | "use", ..] | ["pub", "from" | "use", ..]) {
-            import(&joined(block), root, deps, &mut module.imports);
+            let statement = joined(block);
+            if words.starts_with(&["pub", "from"]) {
+                let mut public = Imports::new();
+                import(&statement, root, deps, &mut public);
+                module.exports.extend(public.into_keys());
+            }
+            import(&statement, root, deps, &mut module.imports);
             continue;
         }
         let (name, params, terms, source, accessor, forward) = match words {
