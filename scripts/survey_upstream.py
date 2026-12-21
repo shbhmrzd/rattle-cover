@@ -211,6 +211,9 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("target/release/rattle-cover"))
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    version = subprocess.check_output([args.binary.resolve(), "--version"], text=True)
+    require(version.strip() == "rattle-cover 0.9.0",
+            "Use --binary with v0.9.0 for the historical survey. See docs/validation.md.")
     files, links = inventory(args.repo)
     runs = {name: run(args.repo, args.binary.resolve(), flags, files, links)
             for name, flags in PROFILES.items()}

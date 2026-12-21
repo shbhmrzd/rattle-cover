@@ -13,7 +13,7 @@ const HELP: &str =
     "rattle-cover analyze [PATH] [--bazel] [--specs] [--json | --gaps-only] [--triage]
     [--fail-on-gap | --fail-on-priority]
 rattle-cover diff [--git] BEFORE AFTER [--bazel] [--specs] [--json | --markdown] [--fail-on POLICY]
-rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json]
+rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json [--signatures]]
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.

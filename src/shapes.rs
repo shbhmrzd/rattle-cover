@@ -1,7 +1,7 @@
 //! Resolve a type where it was declared, and its type arguments where they
 //! were supplied. This matters when two modules use the same short name.
 use super::{
-    modules::{Body, Index},
+    modules::{Body, Index, LibraryShape},
     next, AbstractKind, Words,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,6 +159,27 @@ pub(crate) fn type_params<'a>(binder: Words<'a>) -> impl Iterator<Item = &'a str
     })
 }
 
+// Lifetimes can be omitted as a group. A trailing proof level may be
+// implicit too. Neither has storage, but a missing type or const must still
+// fail rather than shifting a type argument into another parameter's slot.
+pub(crate) fn parameters<'a>(params: Words<'a>, actual: &[Words]) -> Option<Vec<Words<'a>>> {
+    let mut formals = parts(params).peekable();
+    if actual.first().is_none_or(|arg| arg.first() != Some(&"'")) {
+        while formals.next_if(|p| p.first() == Some(&"'")).is_some() {}
+    }
+    let mut matched = Vec::new();
+    for arg in actual {
+        let formal = formals.next()?;
+        if arg.is_empty() || (formal.first() == Some(&"'")) != (arg.first() == Some(&"'")) {
+            return None;
+        }
+        matched.push(formal);
+    }
+    formals
+        .all(|p| p.first() == Some(&"level"))
+        .then_some(matched)
+}
+
 #[derive(Default)]
 pub(crate) struct Outputs {
     pub keys: Vec<String>,
@@ -210,6 +231,9 @@ impl Outputs {
             ["(", ")"] => return Some(()),
             ["(", items @ .., ")"] => {
                 let fields = parts(items).collect::<Vec<_>>();
+                if fields.len() == 1 && items.last() != Some(&",") && next(ty, 0) == ty.len() {
+                    return self.expand(index, ctx, items, prefix, depth + 1);
+                }
                 if !(2..=12).contains(&fields.len()) {
                     return None;
                 }
@@ -222,12 +246,9 @@ impl Outputs {
             ["&", inner @ ..] => {
                 let inner = unborrow(inner);
                 if let Some(value) = inner.strip_prefix(&["mut"]) {
-                    // Returned loans have two endpoints in Rattle contracts.
-                    // Keep both visible so the lend and write-back facts
-                    // cannot mask one another.
-                    if !prefix.starts_with("result") {
-                        return None;
-                    }
+                    // A loan nested in final state has two endpoints too.
+                    // The outer .new selects the state of the argument. The
+                    // inner .old and .new belong to the loan stored there.
                     self.expand(index, ctx, value, &format!("{prefix}.old"), depth + 1)?;
                     return self.expand(index, ctx, value, &format!("{prefix}.new"), depth + 1);
                 }
@@ -266,8 +287,11 @@ impl Outputs {
             return self.leaf(prefix, true);
         }
         let actual = parts(args).collect::<Vec<_>>();
-        if index.standard_wrapper(ctx.file, &names, actual.len()) {
-            return self.abstract_leaf(prefix, AbstractKind::Library);
+        if let Some(shape) = index.standard_wrapper(ctx.file, &names, actual.len()) {
+            return match shape {
+                LibraryShape::Value => self.abstract_leaf(prefix, AbstractKind::Library),
+                LibraryShape::Unit => Some(()),
+            };
         }
         let (file, decl, name) = index.lookup(ctx.file, &names)?;
         let Some(decl) = decl else {
@@ -279,10 +303,7 @@ impl Outputs {
                 _ => None,
             };
         };
-        let formals = parts(decl.params).collect::<Vec<_>>();
-        if formals.len() != actual.len() {
-            return None;
-        }
+        let formals = parameters(decl.params, &actual)?;
         if let Some(model) = index.model(&file, name) {
             self.definitions
                 .insert(prefix.into(), model.definition.clone());
@@ -314,6 +335,7 @@ impl Outputs {
                 }
                 Some(())
             }
+            Body::Foreign => self.abstract_leaf(prefix, AbstractKind::Foreign),
             Body::Unsupported => None,
         }
     }

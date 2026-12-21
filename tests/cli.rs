@@ -12,12 +12,23 @@ fn report_is_json_and_informational_by_default() {
     assert!(out.status.success());
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
-    assert_eq!(r["summary"]["gaps"], 5);
-    assert_eq!(r["summary"]["functions"], 10);
+    assert_eq!(r["summary"]["gaps"], 6);
+    assert_eq!(r["summary"]["functions"], 11);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
     );
+}
+
+#[test]
+fn cache_example_separates_preserved_map_and_unmentioned_counter() {
+    let out = run(&["analyze", "examples/cache.rt", "--json", "--fail-on-gap"]);
+    assert_eq!(out.status.code(), Some(1));
+    let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let f = &r["files"][0]["functions"][0];
+    assert_eq!(f["abstract_outputs"]["self.new.values"], "library");
+    assert_eq!(f["branches"][0]["fields"]["self.new.values"], "preserved");
+    assert_eq!(f["branches"][0]["fields"]["self.new.hits"], "unmentioned");
 }
 
 #[test]
