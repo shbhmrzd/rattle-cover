@@ -3,6 +3,7 @@
 mod callback;
 mod guard;
 mod parse;
+mod patterns;
 
 use crate::{
     evidence::{in_tree, mark_tree, preserved, references},
@@ -50,7 +51,7 @@ struct Definition<'a> {
     captures: Vec<(usize, &'a str)>,
     forward: usize,
     slots: Vec<Option<usize>>,
-    arms: Option<[parse::Arm<'a>; 2]>,
+    arms: Option<patterns::Cases<'a>>,
 }
 
 enum Import<'a> {
@@ -385,7 +386,9 @@ impl<'a> Catalog<'a> {
                                     .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, path))
                         })
                         .collect();
-                    let captures = args.iter().any(|a| a.starts_with("#fn:"));
+                    let captures = args
+                        .iter()
+                        .any(|a| a.starts_with("#fn:") || a.starts_with("#case:"));
                     if def.accessor
                         || (candidates.is_empty() && !captures)
                         || args.len() != def.arity()
@@ -523,28 +526,6 @@ impl<'a> Catalog<'a> {
         }
         out.calls += 1;
         out.note(&def.origin);
-        if let Some(arms) = &def.arms {
-            out.read(args[0].clone(), Evidence::Unknown);
-            if args[0].starts_with('#') {
-                return Some(());
-            }
-            for arm in arms {
-                let actual = &args[arm.index];
-                if let Some(callback) = out.callback(actual) {
-                    out.under.push(format!("{} matches {}", args[0], arm.tag));
-                    let payload = if arm.payload {
-                        vec!["#payload".to_owned()]
-                    } else {
-                        vec![]
-                    };
-                    self.invoke(&callback, &payload, out, fields, depth + 1)?;
-                    out.under.pop();
-                } else {
-                    out.read(actual.clone(), Evidence::Unknown);
-                }
-            }
-            return Some(());
-        }
         let env: Env = def
             .params
             .iter()
@@ -558,6 +539,9 @@ impl<'a> Catalog<'a> {
             env,
             forwarded: &args[def.params.len()..],
         };
+        if let Some(cases) = &def.arms {
+            return self.match_cases(cases, &frame, frame.forwarded, out, fields, depth);
+        }
         for expr in &def.terms {
             if def.forward > 0 {
                 self.term(&frame, outer(expr), out, fields, depth)?;
@@ -582,6 +566,9 @@ impl<'a> Catalog<'a> {
         term.first()?;
         if depth >= MAX_DEPTH {
             return None;
+        }
+        if frame.forwarded.is_empty() && term.first() == Some(&"elim") {
+            return self.eliminate(frame, term, out, fields, depth);
         }
         if frame.forwarded.is_empty() && term.contains(&"→") {
             if let Some(test) = guard::implication(term, env) {
@@ -841,6 +828,7 @@ fn arguments(mut w: Words, env: Option<&Env>, fields: &Fields) -> Option<Vec<Str
 
 #[derive(Default)]
 struct Expansion {
+    variants: Vec<(String, Vec<String>)>,
     callbacks: Vec<std::rc::Rc<callback::Closure>>,
     under: Vec<String>,
     copies: crate::implication::Conditions,

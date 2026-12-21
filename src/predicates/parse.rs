@@ -284,66 +284,6 @@ impl<'a> Context<'a> {
     }
 }
 
-// Recognize exhaustive two-arm dispatch by its equations, never by
-// the wrapper's short name. Each arm must apply its selected parameter
-// exactly once to its own payload, or return the nullary fact directly.
-pub(super) struct Arm<'a> {
-    pub tag: &'a str,
-    pub index: usize,
-    pub payload: bool,
-}
-
-fn arm<'a>(name: &str, eq: &[&'a str]) -> Option<Arm<'a>> {
-    if eq.first() != Some(&name) {
-        return None;
-    }
-    let (tag, a, b, chosen, payload) = match &eq[1..] {
-        ["(", tag, value, ")", a, b, "=", chosen, arg]
-            if value == arg && ident(value) && value != chosen =>
-        {
-            (*tag, *a, *b, *chosen, true)
-        }
-        ["none", a, b, "=", chosen] => ("none", *a, *b, *chosen, false),
-        _ => return None,
-    };
-    if !ident(chosen) {
-        return None;
-    }
-    let index = match (a, b) {
-        ("_", x) if x == chosen => 2,
-        (x, "_") if x == chosen => 1,
-        _ => return None,
-    };
-    Some(Arm {
-        tag,
-        index,
-        payload,
-    })
-}
-
-fn dispatch<'a>(
-    name: &str,
-    slots: &[Option<usize>],
-    a: &[&'a str],
-    b: &[&'a str],
-) -> Option<[Arm<'a>; 2]> {
-    let arms = [arm(name, a)?, arm(name, b)?];
-    if slots.len() != 3
-        || slots[0].is_some()
-        || arms[0].index == arms[1].index
-        || !matches!(
-            (arms[0].tag, arms[1].tag),
-            ("Ok", "Err") | ("Err", "Ok") | ("some", "none") | ("none", "some")
-        )
-        || arms
-            .iter()
-            .any(|a| slots[a.index] != Some(usize::from(a.payload)))
-    {
-        return None;
-    }
-    Some(arms)
-}
-
 pub(super) fn parse<'a>(
     path: &str,
     src: &'a str,
@@ -458,32 +398,48 @@ fn collect<'a>(
                 slots.extend(binder_slots(&header[..header.len() - 4]).unwrap_or_default());
                 (*name, params, terms, joined(block), false, 0)
             }
-            ["pub", name, ":", ..]
-                if declarations.get(name) == Some(&3) && ctx.captures.is_empty() =>
-            {
-                let Some(&end) = top.get(i + 3) else { continue };
+            ["pub", name, ":", ..] if matches!(declarations.get(name), Some(3..=33)) => {
+                let count = declarations[name];
+                let Some(&end) = top.get(i + count) else {
+                    continue;
+                };
                 let header = joined(block);
-                let ty = &header[header.iter().position(|t| *t == ":").unwrap() + 1..];
-                if !balanced(&header) || arity(ty) != Some(3) {
+                if !balanced(&header) {
                     continue;
                 }
-                slots = predicate_slots(ty);
-                arms = dispatch(
-                    name,
-                    &slots,
-                    &joined(&rows[range[1]..top[i + 2]]),
-                    &joined(&rows[top[i + 2]..end]),
-                );
+                let ty = &header[header.iter().position(|w| *w == ":").unwrap() + 1..];
+                let Some(n) = arity(ty) else {
+                    continue;
+                };
+                let own = predicate_slots(ty);
+                if own.len() != n {
+                    continue;
+                }
+                let equations: Vec<_> = top[i + 1..=i + count]
+                    .windows(2)
+                    .map(|pair| joined(&rows[pair[0]..pair[1]]))
+                    .collect();
+                if equations.iter().any(|w| !balanced(w)) {
+                    continue;
+                }
+                let scope = ctx
+                    .captures
+                    .iter()
+                    .map(|(_, p)| *p)
+                    .chain(ctx.hidden.iter().copied())
+                    .collect();
+                arms = super::patterns::Cases::equations(name, &own, equations, scope);
                 if arms.is_none() {
                     continue;
                 }
+                slots.extend(own);
                 (
                     *name,
                     vec![],
                     vec![],
                     joined(&rows[range[0]..end]),
                     false,
-                    3,
+                    n,
                 )
             }
             ["pub", name, ":", ..] if declarations.get(name) == Some(&2) => {

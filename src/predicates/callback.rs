@@ -78,6 +78,11 @@ impl Expansion {
         args: &[String],
     ) {
         for arg in args {
+            if let Some((_, values)) = self.variant(arg) {
+                for p in values {
+                    self.capture(p, fields, roots);
+                }
+            }
             let Some(closure) = self.callback(arg) else {
                 continue;
             };
@@ -189,7 +194,7 @@ impl<'a> Catalog<'a> {
         fields: &Fields,
     ) -> Option<Vec<String>> {
         let env = (!frame.direct).then_some(&frame.env);
-        if !d.slots.iter().any(Option::is_some) {
+        if d.arms.is_none() && !d.slots.iter().any(Option::is_some) && !tail.contains(&"(") {
             return arguments(tail, env, fields);
         }
         let Some(items) = split(tail) else {
@@ -200,6 +205,17 @@ impl<'a> Catalog<'a> {
         for (i, arg) in items.into_iter().enumerate() {
             if let Some(Some(n)) = d.slots.get(i + start) {
                 if let Some(handle) = self.capture(frame, arg, *n, out, fields) {
+                    args.push(handle);
+                    continue;
+                }
+            }
+            if !matches!(d.slots.get(i + start), Some(Some(_)))
+                && (arg.first() == Some(&"(")
+                    || d.arms
+                        .as_ref()
+                        .is_some_and(|c| c.index + d.params.len() == i + start))
+            {
+                if let Some(handle) = out.constructor(outer(arg), &frame.env) {
                     args.push(handle);
                     continue;
                 }
