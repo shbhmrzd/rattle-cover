@@ -13,7 +13,7 @@ fn report_is_json_and_informational_by_default() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
     assert_eq!(r["summary"]["gaps"], 6);
-    assert_eq!(r["summary"]["functions"], 13);
+    assert_eq!(r["summary"]["functions"], 14);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -158,4 +158,25 @@ fn queue_prints_the_bound_guard_and_reports_conditional_counts_separately() {
     assert_eq!(sig["state_referenced"], 1);
     assert_eq!(sig["conditional"], 2);
     assert_eq!(sig["unknown"], 0);
+}
+
+#[test]
+fn wallet_finds_a_missing_field_only_after_applying_the_callback() {
+    let raw = run(&["analyze", "examples/wallet", "--fail-on-gap", "--json"]);
+    assert!(raw.status.success());
+    let linked = run(&[
+        "analyze",
+        "examples/wallet",
+        "--specs",
+        "--fail-on-gap",
+        "--json",
+    ]);
+    assert_eq!(linked.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&linked.stdout).unwrap();
+    let f = &report["files"][0]["functions"][0];
+    assert_eq!(
+        f["branches"][0]["fields"],
+        serde_json::json!({"w.new.owner":"preserved","w.new.balance":"mentioned","w.new.limit":"unmentioned"})
+    );
+    assert_eq!(f["predicates"].as_array().unwrap().len(), 2);
 }

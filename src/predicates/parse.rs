@@ -1,6 +1,6 @@
 //! The subset of AnTT that can expose a record's projections without evaluation.
 use super::{ident, Definition, Import, Imports, Module, Predicate};
-use crate::{bazel::Dependencies, find_top, lexer, next, Words};
+use crate::{bazel::Dependencies, find_top, lexer, next, outer, Words};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn package(root: &str) -> Option<&str> {
@@ -14,6 +14,9 @@ pub(super) fn package(root: &str) -> Option<&str> {
 pub(super) fn import<'a>(w: &[&'a str], root: &str, deps: &Dependencies, into: &mut Imports<'a>) {
     let w = w.strip_prefix(&["pub"]).unwrap_or(w);
     let resolve = |module: &[&str]| {
+        if let ["RattleLemmas", ".", part @ ("Options" | "Results")] = module {
+            return Some(format!("{}{part}.antt", deps.lemmas.get(root)?));
+        }
         let ["Rattle", ".", name, ".", "specs", tail @ ..] = module else {
             return None;
         };
@@ -148,6 +151,39 @@ fn arity(mut ty: Words) -> Option<usize> {
     matches!(ty, ["Type", _]).then_some(n)
 }
 
+// Only slots that syntactically end in Type can hold a predicate or
+// a proposition. Parenthesized arrows in ordinary value types do not
+// turn an arbitrary function argument into a postcondition.
+fn binder_slots(mut w: Words) -> Option<Vec<Option<usize>>> {
+    let mut slots = Vec::new();
+    while !w.is_empty() {
+        if w[0] != "(" {
+            return None;
+        }
+        let n = next(w, 0);
+        let group = w.get(1..n.checked_sub(1)?)?;
+        let at = find_top(group, ":")?;
+        let signature = arity(outer(&group[at + 1..]));
+        slots.extend(vec![signature; at]);
+        w = &w[n..];
+    }
+    Some(slots)
+}
+
+fn predicate_slots(mut w: Words) -> Vec<Option<usize>> {
+    let mut slots = Vec::new();
+    while let Some(at) = find_top(w, "→") {
+        let arg = &w[..at];
+        if let Some(list) = binder_slots(arg) {
+            slots.extend(list)
+        } else {
+            slots.push(arity(outer(arg)))
+        }
+        w = &w[at + 1..];
+    }
+    slots
+}
+
 fn record<'a>(
     header: &[&'a str],
     mut fields: &[Row<'a>],
@@ -190,6 +226,7 @@ fn record<'a>(
 struct Context<'a> {
     captures: Vec<(usize, &'a str)>,
     hidden: BTreeSet<&'a str>,
+    slots: Vec<Option<usize>>,
     header: Vec<&'a str>,
     depth: usize,
 }
@@ -218,6 +255,14 @@ impl<'a> Context<'a> {
             }
             let end = next(args, 0);
             let vars = &args[1..end - 1];
+            if let ["{", level, "}"] = &args[..end] {
+                if !ident(level) || !names.insert(level) {
+                    return None;
+                }
+                ctx.hidden.insert(*level);
+                args = &args[end..];
+                continue;
+            }
             let colon = vars.iter().position(|s| *s == ":")?;
             if colon == 0 || vars.len() <= colon + 1 {
                 return None;
@@ -227,6 +272,7 @@ impl<'a> Context<'a> {
                     return None;
                 }
                 if args[0] == "(" {
+                    ctx.slots.push(arity(outer(&vars[colon + 1..])));
                     ctx.captures.push((row.line, name))
                 } else {
                     ctx.hidden.insert(name);
@@ -236,6 +282,66 @@ impl<'a> Context<'a> {
         }
         Some(ctx)
     }
+}
+
+// Recognize exhaustive two-arm dispatch by its equations, never by
+// the wrapper's short name. Each arm must apply its selected parameter
+// exactly once to its own payload, or return the nullary fact directly.
+pub(super) struct Arm<'a> {
+    pub tag: &'a str,
+    pub index: usize,
+    pub payload: bool,
+}
+
+fn arm<'a>(name: &str, eq: &[&'a str]) -> Option<Arm<'a>> {
+    if eq.first() != Some(&name) {
+        return None;
+    }
+    let (tag, a, b, chosen, payload) = match &eq[1..] {
+        ["(", tag, value, ")", a, b, "=", chosen, arg]
+            if value == arg && ident(value) && value != chosen =>
+        {
+            (*tag, *a, *b, *chosen, true)
+        }
+        ["none", a, b, "=", chosen] => ("none", *a, *b, *chosen, false),
+        _ => return None,
+    };
+    if !ident(chosen) {
+        return None;
+    }
+    let index = match (a, b) {
+        ("_", x) if x == chosen => 2,
+        (x, "_") if x == chosen => 1,
+        _ => return None,
+    };
+    Some(Arm {
+        tag,
+        index,
+        payload,
+    })
+}
+
+fn dispatch<'a>(
+    name: &str,
+    slots: &[Option<usize>],
+    a: &[&'a str],
+    b: &[&'a str],
+) -> Option<[Arm<'a>; 2]> {
+    let arms = [arm(name, a)?, arm(name, b)?];
+    if slots.len() != 3
+        || slots[0].is_some()
+        || arms[0].index == arms[1].index
+        || !matches!(
+            (arms[0].tag, arms[1].tag),
+            ("Ok", "Err") | ("Err", "Ok") | ("some", "none") | ("none", "some")
+        )
+        || arms
+            .iter()
+            .any(|a| slots[a.index] != Some(usize::from(a.payload)))
+    {
+        return None;
+    }
+    Some(arms)
 }
 
 pub(super) fn parse<'a>(
@@ -336,6 +442,8 @@ fn collect<'a>(
             import(&statement, root, deps, &mut module.imports);
             continue;
         }
+        let mut slots = ctx.slots.clone();
+        let mut arms = None;
         let (name, params, terms, source, accessor, forward) = match words {
             ["pub", "record", name, rest @ ..] if declarations.get(name) == Some(&1) => {
                 let Some(start) = block.iter().position(|r| r.words.last() == Some(&"where"))
@@ -347,7 +455,36 @@ fn collect<'a>(
                 let Some((params, terms)) = record(&header, &block[start + 1..]) else {
                     continue;
                 };
+                slots.extend(binder_slots(&header[..header.len() - 4]).unwrap_or_default());
                 (*name, params, terms, joined(block), false, 0)
+            }
+            ["pub", name, ":", ..]
+                if declarations.get(name) == Some(&3) && ctx.captures.is_empty() =>
+            {
+                let Some(&end) = top.get(i + 3) else { continue };
+                let header = joined(block);
+                let ty = &header[header.iter().position(|t| *t == ":").unwrap() + 1..];
+                if !balanced(&header) || arity(ty) != Some(3) {
+                    continue;
+                }
+                slots = predicate_slots(ty);
+                arms = dispatch(
+                    name,
+                    &slots,
+                    &joined(&rows[range[1]..top[i + 2]]),
+                    &joined(&rows[top[i + 2]..end]),
+                );
+                if arms.is_none() {
+                    continue;
+                }
+                (
+                    *name,
+                    vec![],
+                    vec![],
+                    joined(&rows[range[0]..end]),
+                    false,
+                    3,
+                )
             }
             ["pub", name, ":", ..] if declarations.get(name) == Some(&2) => {
                 let Some(&end) = top.get(i + 2) else { continue };
@@ -381,6 +518,7 @@ fn collect<'a>(
                     let Some(n) = arity(ty).and_then(|n| n.checked_sub(vars.len())) else {
                         continue;
                     };
+                    slots.extend(predicate_slots(ty));
                     // Only a named application may forward trailing arguments.
                     if n > 0 && !eq.get(at + 1).is_some_and(|s| ident(s)) {
                         continue;
@@ -424,6 +562,8 @@ fn collect<'a>(
                 terms,
                 origin,
                 captures: ctx.captures.clone(),
+                slots,
+                arms,
                 accessor,
                 forward,
             },

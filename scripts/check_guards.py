@@ -14,12 +14,14 @@ LABELS = ("preserved", "mentioned", "conditional", "unmentioned")
 REFS = {"mentioned", "preserved", "selector", "equality"}
 
 
-def evidence(repo, baseline, current):
+def evidence(repo, baseline, current, shared_deps=None):
     """Use the exact same source map with both versions of the Rust library."""
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp).resolve() / "compare-fields"
         cmd = ["rustc", "--edition=2021", "-O", str(Path(__file__).with_name("compare_fields.rs")),
                "-o", str(exe)]
+        if shared_deps:
+            cmd.extend(["-L", f"dependency={shared_deps}"])
         for name, release in (("baseline", baseline), ("rattle_cover", current)):
             cmd.extend(["-L", f"dependency={release}/deps",
                         "--extern", f"{name}={release}/librattle_cover.rlib"])
@@ -28,9 +30,9 @@ def evidence(repo, baseline, current):
         return result.splitlines()
 
 
-def compare(lines, before, after):
+def compare(lines, before, after, *, initial=468038, allow_changes=None):
     a, b = analyzed(before), analyzed(after)
-    require(len(a) == 62192 and before["counts"]["unknown"] == 468038, "Wrong baseline")
+    require(len(a) == 62192 and before["counts"]["unknown"] == initial, "Wrong baseline")
     require(a.keys() == b.keys() and skipped(before) == skipped(after), "Inventory changed")
     counts = [defaultdict(Counter), defaultdict(Counter)]
     rows, changes = defaultdict(Counter), Counter()
@@ -62,16 +64,19 @@ def compare(lines, before, after):
         for totals, survey in zip(counts, (a, b)):
             for field in (*EVIDENCE, "state_pairs", "state_referenced"):
                 require(totals[key][field] == survey[key][field], (key, field))
-    require(not any(old in ("preserved", "selector", "conditional", "equality")
-                    for old, _ in changes), "Prior equality, selector or guard changed")
+    if allow_changes is None:
+        require(not any(old in ("preserved", "selector", "conditional", "equality")
+                        for old, _ in changes), "Prior equality, selector or guard changed")
+    else:
+        require(changes.keys() <= allow_changes, f"Unexpected transitions: {changes.keys() - allow_changes}")
     return rows, changes
 
 
-def write_csv(dest, rows):
+def write_csv(dest, rows, baseline_column="unknown_v011"):
     columns = ("original", *LABELS, "unknown", "new_unknown", "state")
     with dest.open("w", newline="", encoding="utf-8") as out:
         writer = csv.writer(out)
-        writer.writerow(["path", "name", "line", "unknown_v011", *LABELS,
+        writer.writerow(["path", "name", "line", baseline_column, *LABELS,
                          "still_unknown", "new_unknown", "resolved_state", "source"])
         for key in sorted(rows):
             file, _, line = key

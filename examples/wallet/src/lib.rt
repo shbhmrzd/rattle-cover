@@ -1,0 +1,13 @@
+// The contract preserves the owner and resets the balance.
+// Should it also say what happens to the limit?
+pub struct Wallet {
+    pub owner: u64,
+    pub balance: u64,
+    pub limit: u64,
+}
+
+pub fn empty(w: &mut Wallet)
+    ensures { specs.Check (λ after. (after.owner ≡ w.old.owner) × specs.Empty after) w.new }
+{
+    w.balance = 0;
+}

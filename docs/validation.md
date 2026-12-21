@@ -1,16 +1,41 @@
 # Checking against Anthropic’s examples
 
+## Callback comparison
+
+The [v0.13 report](callback-coverage.md) compares v0.12 with two builds from the same pull request. The [first commit](https://github.com/shbhmrzd/rattle-cover/commit/e485686b93e41d15f47315f1c7d9529ef6c7776d) adds public re-exports. The final build adds higher-order resolution. Use a checkout with its Git history available, Python 3.9 or later and one stable Rust toolchain. The script reads the pinned revision directly from a sibling clone of Rattle.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+mkdir -p target/v12-src/release target/export-control/release
+git archive 1072bb99fd4af782785545b6535b9df386b9f96d Cargo.toml Cargo.lock src | tar -x -C target/v12-src
+git archive e485686b93e41d15f47315f1c7d9529ef6c7776d Cargo.toml Cargo.lock src | tar -x -C target/export-control
+for name in v12-src export-control; do
+  cargo build --release --locked --manifest-path "target/$name/Cargo.toml" --target-dir target/bench
+  cp target/bench/release/rattle-cover target/bench/release/librattle_cover.rlib "target/$name/release/"
+done
+cargo clean --release --target-dir target/bench -p rattle-cover
+cargo build --release --locked --target-dir target/bench
+python3 -B scripts/check_callbacks.py ../rattle \
+  --report target/callback-coverage.md --csv target/callback-coverage.csv
+cmp docs/callback-coverage.md target/callback-coverage.md
+```
+
+The shared build directory lets the Rust comparator link both versions against the same dependencies. The clean step discards just the project's build products in that directory because the intermediate and final crates have the same version. Use a fresh benchmark directory when repeating the whole procedure.
+
+The comparison checks all three Git surveys, pairs the baseline library with each later library and rejects unexpected label changes. Each CSV row links to a declaration. The four classifications and `still_unknown` sum to `unknown_v012`. The `resolved_state` column counts the mutable and IO subset. The two syntax failures are expected upstream error tests.
+
 ## Guarded predicate comparison
 
 The [v0.12 report](guard-coverage.md) tracks all 468,038 v0.11 unknowns by their original field paths and outcomes. Use Python 3.9 or later, Git and the same stable Rust toolchain for both builds. Run the following from the rattle-cover checkout with its Git history available.
 
 ```sh
-git clone https://github.com/anthropics/rattle.git ../rattle
+# Reuse the upstream clone and v0.12 build above
 mkdir -p target/v11-src
 git archive 43210f71e71abf4a0e10ab06c6f896f61b421849 Cargo.toml Cargo.lock src | tar -x -C target/v11-src
-cargo build --release --locked --manifest-path target/v11-src/Cargo.toml --target-dir target/v11
-cargo build --release --locked
-python3 -B scripts/check_guards.py ../rattle \
+cargo build --release --locked --manifest-path target/v11-src/Cargo.toml --target-dir target/bench
+mkdir -p target/v11/release
+cp target/bench/release/rattle-cover target/v11/release/
+python3 -B scripts/check_guards.py ../rattle --baseline target/bench/release --current target/v12-src/release \
   --report target/guard-coverage.md --csv target/guard-coverage.csv
 cmp docs/guard-coverage.md target/guard-coverage.md
 ```
