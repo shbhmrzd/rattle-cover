@@ -1,16 +1,34 @@
 # Checking against Anthropic’s examples
 
+## Guarded predicate comparison
+
+The [v0.12 report](guard-coverage.md) tracks all 468,038 v0.11 unknowns by their original field paths and outcomes. Use Python 3.9 or later, Git and the same stable Rust toolchain for both builds. Run the following from the rattle-cover checkout with its Git history available.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+mkdir -p target/v11-src
+git archive 43210f71e71abf4a0e10ab06c6f896f61b421849 Cargo.toml Cargo.lock src | tar -x -C target/v11-src
+cargo build --release --locked --manifest-path target/v11-src/Cargo.toml --target-dir target/v11
+cargo build --release --locked
+python3 -B scripts/check_guards.py ../rattle \
+  --report target/guard-coverage.md --csv target/guard-coverage.csv
+cmp docs/guard-coverage.md target/guard-coverage.md
+```
+
+The script checks both full CLI surveys against the Git inventory, including the two expected malformed fixtures. It then links both Rust libraries into a comparison program. The program loads a single snapshot, omits only those two invalid inputs and matches every file, declaration, outcome and field. Each change must reconcile with each version’s per-function evidence and state totals. The comparison checks prior equalities, preservation, selectors and recorded guards separately.
+
+The CSV lists every declaration with an original or newly unknown pair. The four new labels plus `still_unknown` sum to `unknown_v011`. Add `new_unknown` to `still_unknown` for the current total. The `resolved_state` column counts recovered mutable-state and IO pairs within the four labels. Sort by `conditional` to inspect assumptions or by `still_unknown` to prioritize future work.
+
 ## Whole-record comparison
 
 The [v0.11 report](predicate-coverage.md) compares the same 610,067 unknown pairs on the pinned upstream revision. Use Python 3.9 or later, Git and stable Rust. From this repository, run the following with a sibling clone of Rattle.
 
 ```sh
-git clone https://github.com/anthropics/rattle.git ../rattle
-cargo build --release --locked
+# Reuse the upstream clone and v0.11 build from the guarded predicate comparison
 cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
   --rev a58a4e9509ad8f46819d92941e568867e35b1f08 --root target/v10 rattle-cover
 python3 -B scripts/check_predicates.py ../rattle --baseline target/v10/bin/rattle-cover \
-  --report target/predicate-coverage.md --csv target/predicate-coverage.csv
+  --binary target/v11/release/rattle-cover --report target/predicate-coverage.md --csv target/predicate-coverage.csv
 cmp docs/predicate-coverage.md target/predicate-coverage.md
 ```
 

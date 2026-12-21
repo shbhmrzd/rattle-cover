@@ -29,6 +29,24 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Check a guarded predicate
+
+The [queue example](examples/queue/src/lib.rt) promises `specs.Clears q.old q.new`. Its [definition](examples/queue/specs/Lib.antt) inherits both arguments from an anonymous module. It preserves the owner on every return. Its constraint on the new count and limit depends on whether the old queue was valid.
+
+```sh
+cargo run --locked -- analyze examples/queue --specs
+```
+
+```text
+q.new.count    conditional
+  when Valid q.old
+q.new.limit    conditional
+  when Valid q.old
+q.new.owner    preserved
+```
+
+On the pinned Rattle checkout, v0.12 reclassified **73,384 of 468,038 unknown pairs (15.7%)**. Of those, 4,752 have conditional evidence. No previously classified pair became unknown. See [how module arguments and guards work](docs/analysis.md#parameterized-modules-and-guards) and the [field-by-field comparison](docs/guard-coverage.md).
+
 ## Follow a whole-record predicate
 
 The [ledger contract](examples/ledger/src/lib.rt) says `ensures { specs.Cleared book.old book.new }`. Which fields can a caller rely on? Run the scanner on the crate so it can read the [predicate definition](examples/ledger/specs/Lib.antt).
@@ -189,7 +207,7 @@ rattle-cover diff --git "$base" HEAD --fail-on regression
 | Diff policy | Fails on |
 | --- | --- |
 | `--fail-on never` (default) | Only input or analysis errors |
-| `--fail-on regression` | A new unmentioned field, lost preservation, a weakened equality, an unconditional reference becoming conditional, or a previously recorded input guard disappearing |
+| `--fail-on regression` | A new unmentioned field, lost preservation, a weakened equality, an unconditional reference becoming conditional, or a previously recorded guard disappearing |
 | `--fail-on review` | All regressions plus uncertain changes such as a deleted outcome, removed function or an edited predicate with identical field labels |
 
 Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. Without `--bazel` or `--specs`, a Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
@@ -204,7 +222,7 @@ For each supported function, the scanner collects result fields and the final st
 | `preserved` | A mutable field or parent record equals its own old value, including a field copied unchanged by a supported record update. |
 | `equality` | A field is equated to an expression without other recognized outputs, directly or via a supported quantified equality. |
 | `mentioned` | The field appears in a recognized clause, for example a bound. |
-| `conditional` | An input guard limits the reference. Check the listed conditions before relying on it. |
+| `conditional` | A guard limits the reference. Check the listed conditions before relying on it. |
 | `unknown` | An opaque or unsupported expression may refer to the field. |
 | `unmentioned` | No explicit reference was found on this outcome. Check whether the omission is intentional. |
 

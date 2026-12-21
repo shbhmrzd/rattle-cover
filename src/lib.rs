@@ -89,7 +89,7 @@ pub struct Branch {
     pub condition: String,
     pub line: usize,
     pub fields: BTreeMap<String, Evidence>,
-    /// Input guards supporting conditional references, grouped by field.
+    /// Guards supporting conditional references, grouped by field.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub conditions: BTreeMap<String, BTreeSet<String>>,
 }
@@ -429,7 +429,9 @@ fn parse_fn<'a>(
         definitions: outputs.definitions,
     };
     records.apply_helper(file, ret, &clauses, &mut function);
-    records.predicates.refine(file, &clauses, &mut function);
+    records
+        .predicates
+        .refine(file, params, &clauses, &mut function);
     local.inspect(
         &mut function,
         params,

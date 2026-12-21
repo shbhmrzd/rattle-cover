@@ -889,3 +889,46 @@ fn spec_only_edits_reach_unchanged_callers_at_each_revision() {
         1,
     );
 }
+
+#[test]
+fn git_diff_detects_changed_module_guards_and_ignores_only_line_moves() {
+    let repo = Sandbox::create();
+    repo.git(&["init", "-q"]);
+    repo.write("src/lib.rt", include_str!("../examples/queue/src/lib.rt"));
+    let spec = include_str!("../examples/queue/specs/Lib.antt");
+    let path = "specs/Lib.antt";
+    repo.write(path, spec);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-qm", "original"]);
+    repo.write(path, &format!("-- comment\n{spec}"));
+    repo.git(&["commit", "-qam", "shift module"]);
+    repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--fail-on",
+            "review",
+        ],
+        0,
+    );
+    repo.write(path, &spec.replace("Valid before →", "Other before →"));
+    repo.git(&["commit", "-qam", "change premise"]);
+    let out = repo.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--fail-on",
+            "regression",
+            "--json",
+        ],
+        1,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["summary"]["regressions"], 2);
+}

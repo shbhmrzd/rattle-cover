@@ -231,6 +231,19 @@ pub fn inventory(
     scope: Scope,
     signatures: bool,
 ) -> Result<(rattle_cover::survey::Survey, Vec<String>), String> {
+    let (src, aliases, links) = inventory_sources(root, git_mode, scope)?;
+    let report =
+        rattle_cover::survey::survey_with_aliases(&src, scope.bazel, &aliases, signatures)?;
+    Ok((report, links))
+}
+
+// The comparison harness uses exactly the same regular files and aliases
+// as the survey. Neither path follows a filesystem link.
+pub fn inventory_sources(
+    root: &str,
+    git_mode: bool,
+    scope: Scope,
+) -> Result<(Tree, Tree, Vec<String>), String> {
     let tree = if git_mode {
         tree(root, scope, true)?
     } else {
@@ -242,9 +255,7 @@ pub fn inventory(
     };
     let src = read_sources(&tree.files, git_mode)?;
     let aliases = tree.aliases(git_mode, scope.bazel)?;
-    let report =
-        rattle_cover::survey::survey_with_aliases(&src, scope.bazel, &aliases, signatures)?;
-    Ok((report, tree.links.into_keys().collect()))
+    Ok((src, aliases, tree.links.into_keys().collect()))
 }
 
 // Accept only one relative hop to an already selected regular source.
