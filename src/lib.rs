@@ -9,6 +9,7 @@ mod modules;
 pub mod review;
 mod shapes;
 mod spec;
+pub mod survey;
 pub mod triage;
 use evidence::{inspect, projection, references};
 pub use helpers::Helper;
@@ -450,12 +451,19 @@ fn scan<'a>(
     tokens: &'a lexer::Tokens<'a>,
     file: &str,
     records: &Index<'a>,
+    mut named_sites: Option<&mut usize>,
 ) -> Result<Review, String> {
     let w = &tokens.words;
     let local = review::Local::new(tokens);
     let mut review = Review {
         functions: vec![],
         skipped: vec![],
+    };
+    let mut visit = |at: usize, owner| {
+        if let Some(n) = named_sites.as_deref_mut() {
+            *n += usize::from(survey::named_fn(&w[at..]));
+        }
+        parse_fn(tokens, at, &mut review, records, file, owner, &local)
     };
     let mut i = 0;
     while i < w.len() {
@@ -466,7 +474,7 @@ fn scan<'a>(
                     let mut j = body + 1;
                     while j < end - 1 {
                         j = if w[j] == "fn" {
-                            parse_fn(tokens, j, &mut review, records, file, Some(owner), &local)?
+                            visit(j, Some(owner))?
                         } else {
                             next(w, j)
                         };
@@ -477,7 +485,7 @@ fn scan<'a>(
             }
         }
         i = if w[i] == "fn" {
-            parse_fn(tokens, i, &mut review, records, file, None, &local)?
+            visit(i, None)?
         } else {
             next(w, i)
         };
@@ -491,7 +499,7 @@ fn scan<'a>(
 pub fn analyze_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
-    analyze_snapshot(sources, bazel::Dependencies::new())
+    analyze_snapshot(sources, bazel::Dependencies::new(), None)
 }
 
 /// Resolve literal local Bazel dependencies inside one source snapshot.
@@ -499,12 +507,13 @@ pub fn analyze_files(
 pub fn analyze_bazel_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
-    analyze_snapshot(sources, bazel::connections(sources))
+    analyze_snapshot(sources, bazel::connections(sources), None)
 }
 
 fn analyze_snapshot(
     sources: &BTreeMap<String, String>,
     deps: bazel::Dependencies,
+    mut survey: Option<&mut survey::Survey>,
 ) -> Result<BTreeMap<String, Review>, String> {
     let mut tokens = BTreeMap::new();
     let mut helpers = BTreeMap::new();
@@ -524,10 +533,17 @@ fn analyze_snapshot(
         ) {
             continue;
         }
-        tokens.insert(
-            file.clone(),
-            lexer::lex(src).map_err(|e| format!("{file}: {e}"))?,
-        );
+        match lexer::lex(src) {
+            Ok(t) => {
+                tokens.insert(file.clone(), t);
+            }
+            Err(e) => match &mut survey {
+                Some(report) => {
+                    report.errors.insert(file.clone(), e);
+                }
+                None => return Err(format!("{file}: {e}")),
+            },
+        }
     }
     let words = tokens
         .iter()
@@ -535,14 +551,22 @@ fn analyze_snapshot(
         .collect();
     let mut index = Index::build(&words, deps);
     index.helpers = helpers;
-    tokens
-        .iter()
-        .map(|(file, t)| {
-            scan(t, file, &index)
-                .map(|r| (file.clone(), r))
-                .map_err(|e| format!("{file}: {e}"))
-        })
-        .collect()
+    let mut reviews = BTreeMap::new();
+    for (file, t) in &tokens {
+        let mut visited = 0;
+        let result = scan(t, file, &index, survey.is_some().then_some(&mut visited));
+        match (result, &mut survey) {
+            (Ok(review), Some(report)) => report.record(file, &t.words, review, visited),
+            (Err(e), Some(report)) => {
+                report.errors.insert(file.clone(), e);
+            }
+            (Ok(review), None) => {
+                reviews.insert(file.clone(), review);
+            }
+            (Err(e), None) => return Err(format!("{file}: {e}")),
+        }
+    }
+    Ok(reviews)
 }
 
 /// Analyze one isolated file without loading other sources.
@@ -550,5 +574,5 @@ pub fn analyze(source: &str) -> Result<Review, String> {
     let tokens = lexer::lex(source)?;
     let files = BTreeMap::from([("lib.rt".into(), tokens.words.as_slice())]);
     let index = Index::build(&files, bazel::Dependencies::new());
-    scan(&tokens, "lib.rt", &index)
+    scan(&tokens, "lib.rt", &index, None)
 }

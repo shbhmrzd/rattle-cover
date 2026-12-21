@@ -603,3 +603,152 @@ fn symlinked_helper_is_not_used() {
     let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(scan["summary"]["unknown"], 2);
 }
+
+fn survey(repo: &Sandbox, options: &[&str], code: i32) -> serde_json::Value {
+    let mut args = vec!["survey", "--json"];
+    args.extend_from_slice(options);
+    serde_json::from_slice(&repo.run(&args, code).stdout).unwrap()
+}
+
+#[test]
+fn survey_isolates_lex_and_scan_errors_without_weakening_analysis() {
+    let s = Sandbox::create();
+    s.write("a.rt", "fn broken() {");
+    s.write("b.rt", "fn partial()->u8 {} fn");
+    s.write("c.rt", "fn good()->u8 ensures {result ≡ 1} {1}");
+    s.run(&["analyze", ".", "--json"], 2);
+    let v = survey(&s, &[], 1);
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["scanned_files"], 1);
+    assert_eq!(v["files_with_functions"], 1);
+    assert_eq!(v["regular_files"], 3);
+    assert_eq!(v["counts"]["analyzed"], 1);
+    assert_eq!(v["counts"]["fully_referenced"], 1);
+    assert_eq!(v["counts"]["with_reference"], 1);
+    assert_eq!(v["errors"]["a.rt"], "expected closing }");
+    assert_eq!(v["errors"]["b.rt"], "line 1: missing function name");
+    assert!(v["files"]["b.rt"].is_null());
+    assert_eq!(v["files"]["c.rt"]["counts"], v["counts"]);
+}
+
+#[test]
+fn survey_distinguishes_skipped_signatures_from_unvisited_tokens() {
+    let s = Sandbox::create();
+    s.write(
+        "lib.rt",
+        r#"
+        // fn commented_out() {}
+        type Alias = fn(u8);
+        trait Interface { fn ignored()->u8; }
+        struct Row{id:u8}
+        impl Row { fn read(&self)->u8 { "fn quoted()"; fn nested() {} } }
+        fn empty() {}
+        fn generic<T>(a:T)->u8 ensures {result ≡ 0} {0}
+        fn broken_signature;
+    "#,
+    );
+    let v = survey(&s, &["."], 0);
+    let c = &v["counts"];
+    assert_eq!(c["named_fn_tokens"], 5);
+    assert_eq!(c["outside_scope"], 2);
+    assert_eq!(c["analyzed"], 2);
+    assert_eq!(c["skipped"], 2);
+    assert_eq!(c["no_output"], 1);
+    assert_eq!(c["with_postcondition"], 1);
+    assert_eq!(c["field_outcomes"], 2);
+    assert_eq!(c["unmentioned_without_postcondition"], 1);
+    assert_eq!(v["skip_reasons"]["unsupported signature"], 1);
+    assert_eq!(v["files"]["lib.rt"]["skipped"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn survey_distinguishes_empty_inputs_type_only_files_and_partial_reports() {
+    let s = Sandbox::create();
+    s.run(&["survey"], 2);
+    s.run(&["survey", "--git"], 2);
+    s.write("type.rt", "struct Row{id:u8}");
+    s.run(&["survey", "type.rt"], 2);
+    s.run(&["survey", "--fail-on-gap"], 2);
+    let out = s.run(&["survey"], 0);
+    assert!(String::from_utf8(out.stdout).unwrap().contains("(n/a)"));
+    s.write("type.rt", "fn unfinished() {");
+    let v = survey(&s, &[], 1);
+    assert_eq!(v["scanned_files"], 0);
+    assert_eq!(v["regular_files"], 1);
+    assert_eq!(v["counts"]["analyzed"], 0);
+}
+
+#[test]
+fn survey_preserves_module_context_and_counts_opaque_state() {
+    let s = Sandbox::create();
+    s.write(
+        "src/lib.rt",
+        "mod data; use data::Row;
+        fn read()->Row ensures {result.id ≡ 1} {}
+        fn modify(row:&mut Row) ensures {Keeps row.old row.new} {}",
+    );
+    s.write("src/data.rt", "pub struct Row{id:u8,value:u8}");
+    let v = survey(&s, &[], 0);
+    let c = &v["counts"];
+    assert_eq!(c["analyzed"], 2);
+    assert_eq!(c["referenced"], 1);
+    assert_eq!(c["unknown"], 2);
+    assert_eq!(c["unknown_state"], 2);
+    assert_eq!(c["unknown_only"], 1);
+    assert_eq!(c["unmentioned"], 1);
+    assert_eq!(c["unmentioned_without_postcondition"], 0);
+}
+
+#[test]
+fn survey_resolves_bazel_and_local_specs_only_when_requested() {
+    let s = Sandbox::create();
+    s.write("pkg/src/lib.rt", MEASURED);
+    s.write("pkg/specs/Lib.antt", MEASURE);
+    s.write("dep/src/lib.rt", "pub struct Row{id:u8}");
+    s.write("dep/BUILD.bazel", "rattle_library(name='data')");
+    s.write(
+        "api/BUILD.bazel",
+        "rattle_library(name='api',deps=['//dep:data'])",
+    );
+    s.write(
+        "api/src/lib.rt",
+        "use data::Row; fn read()->Row ensures {result.id ≡ 1} {}",
+    );
+    let base = survey(&s, &[], 0);
+    assert_eq!(base["counts"]["analyzed"], 1);
+    assert_eq!(base["counts"]["unknown_state"], 0);
+    assert_eq!(base["counts"]["unknown"], 2);
+    assert_eq!(base["skip_reasons"]["unresolved imported result type"], 1);
+    let v = survey(&s, &["--bazel", "--specs"], 0);
+    assert_eq!(v["source_paths"], 3);
+    assert_eq!(v["counts"]["analyzed"], 2);
+    assert_eq!(v["counts"]["referenced"], 2);
+    assert_eq!(v["counts"]["unknown"], 0);
+    assert_eq!(v["counts"]["unmentioned"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn survey_counts_links_once_and_includes_target_in_git_and_directories() {
+    let s = Sandbox::create();
+    s.git(&["init", "-q"]);
+    s.write("target/src/lib.rt", "fn read()->u8 {}");
+    std::os::unix::fs::symlink("target/src/lib.rt", s.0.join("copy.rt")).unwrap();
+    std::os::unix::fs::symlink("missing", s.0.join("bad.rt")).unwrap();
+    std::os::unix::fs::symlink(".", s.0.join("loop")).unwrap();
+    s.git(&["add", "-f", "."]);
+    s.git(&["commit", "-qm", "base"]);
+    let local = survey(&s, &[], 0);
+    assert_eq!(local["source_paths"], 3);
+    assert_eq!(local["scanned_files"], 1);
+    assert_eq!(local["symlinks"], serde_json::json!(["bad.rt", "copy.rt"]));
+    s.run(&["analyze", "."], 2);
+    s.write("target/src/lib.rt", "fn broken(){");
+    s.write("untracked.rt", "fn dirty() {}");
+    let git = survey(&s, &["--git", "HEAD"], 0);
+    assert_eq!(git["files"], local["files"]);
+    assert_eq!(git["symlinks"], local["symlinks"]);
+    assert_eq!(git["source_paths"], local["source_paths"]);
+    assert_eq!(git["mode"], "git");
+    s.run(&["survey", "--git", "missing"], 2);
+}

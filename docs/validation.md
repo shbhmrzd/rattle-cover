@@ -1,5 +1,20 @@
 # Checking against Anthropic’s examples
 
+## Repository survey
+
+The [v0.9 report](repository-coverage.md) covers all tracked `.rt` paths. Use Python 3.9 or later and a local Git clone containing the pinned commit. The script reads committed blobs, so the upstream working tree can stay on any branch.
+
+```sh
+cargo build --release --locked
+git clone https://github.com/anthropics/rattle.git ../rattle
+python3 scripts/survey_upstream.py ../rattle --report target/repository-coverage.md
+cmp docs/repository-coverage.md target/repository-coverage.md
+```
+
+The script runs four surveys, checks paths and symlink destinations against Git, checks both error fixtures against their expected diagnostics and verifies per-file counts and totals. Each survey must return a partial report with exactly those two failures. A new failure or a missing source stops reproduction. No Rattle compiler, Bazel build or proof run is involved.
+
+## Compatibility sample
+
 The scanner was tested with a subset of [Rattle’s initial release](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests). The compatibility check uses a local copy of `rattle/tests`, Python 3.9 or later and the release build. It writes temporary copies and never edits the upstream checkout.
 
 ```sh

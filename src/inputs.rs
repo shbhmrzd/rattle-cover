@@ -30,7 +30,14 @@ fn metadata(path: &Path) -> bool {
     )
 }
 
-fn files(path: &Path, scope: Scope) -> io::Result<Vec<PathBuf>> {
+// A survey requests a link inventory and includes directories named target.
+// Ordinary reviews keep ignoring build output and all symlinks.
+fn files(
+    path: &Path,
+    scope: Scope,
+    mut links: Option<&mut Vec<String>>,
+) -> io::Result<Vec<PathBuf>> {
+    let root = path;
     let mut paths = vec![];
     let mut todo = vec![path.to_owned()];
     while let Some(path) = todo.pop() {
@@ -38,9 +45,17 @@ fn files(path: &Path, scope: Scope) -> io::Result<Vec<PathBuf>> {
         if kind.is_dir() {
             for entry in fs::read_dir(&path)? {
                 let e = entry?;
-                if e.file_name() != ".git" && e.file_name() != "target" {
+                if e.file_name() != ".git" && (links.is_some() || e.file_name() != "target") {
                     todo.push(e.path());
                 }
+            }
+        } else if kind.is_symlink() && path.extension().is_some_and(|ext| ext == "rt") {
+            if let Some(links) = &mut links {
+                let relative = path.strip_prefix(root).unwrap_or(&path);
+                let name = relative.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "link name is not UTF-8")
+                })?;
+                links.push(name.replace(std::path::MAIN_SEPARATOR, "/"));
             }
         } else if kind.is_file() && scope.includes(&path) {
             paths.push(path);
@@ -65,7 +80,7 @@ fn read(path: &Path) -> Result<Review, String> {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("invalid filename")?;
-        return snapshot(&local(parent, Scope::default())?, false, false)?
+        return snapshot(&local(parent, Scope::default(), None)?, false, false)?
             .remove(key)
             .ok_or_else(|| format!("missing source: {}", path.display()));
     }
@@ -90,7 +105,7 @@ fn git(args: &[&str]) -> Result<String, String> {
 
 type Tree = BTreeMap<String, String>;
 
-fn tree(rev: &str, scope: Scope) -> Result<Tree, String> {
+fn tree(rev: &str, scope: Scope, mut links: Option<&mut Vec<String>>) -> Result<Tree, String> {
     let commit = git(&[
         "rev-parse",
         "--verify",
@@ -101,12 +116,21 @@ fn tree(rev: &str, scope: Scope) -> Result<Tree, String> {
     let mut map = Tree::new();
     for entry in items.split_terminator('\0') {
         let (meta, path) = entry.split_once('\t').ok_or("malformed ls-tree record")?;
-        if !scope.includes(Path::new(path)) || path.split('/').any(|c| c == "target" || c == ".git")
+        if !scope.includes(Path::new(path))
+            || path
+                .split('/')
+                .any(|c| (links.is_none() && c == "target") || c == ".git")
         {
             continue;
         }
         let mut parts = meta.split_ascii_whitespace();
-        if !matches!(parts.next(), Some("100644" | "100755")) {
+        let mode = parts.next();
+        if mode == Some("120000") && path.ends_with(".rt") {
+            if let Some(links) = &mut links {
+                links.push(path.to_owned());
+            }
+        }
+        if !matches!(mode, Some("100644" | "100755")) {
             continue;
         }
         if parts.next() != Some("blob") {
@@ -120,9 +144,9 @@ fn tree(rev: &str, scope: Scope) -> Result<Tree, String> {
     Ok(map)
 }
 
-fn local(root: &Path, scope: Scope) -> Result<Tree, String> {
+fn local(root: &Path, scope: Scope, links: Option<&mut Vec<String>>) -> Result<Tree, String> {
     let mut map = Tree::new();
-    for path in files(root, scope).map_err(|e| format!("{}: {e}", root.display()))? {
+    for path in files(root, scope, links).map_err(|e| format!("{}: {e}", root.display()))? {
         let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let name = relative
             .to_str()
@@ -173,7 +197,7 @@ fn batch(paths: &[(&String, &String)], out: &mut Tree) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot(tree: &Tree, git_mode: bool, bazel: bool) -> Result<BTreeMap<String, Review>, String> {
+fn read_sources(tree: &Tree, git_mode: bool) -> Result<Tree, String> {
     let mut src = Tree::new();
     if git_mode {
         for paths in tree.iter().collect::<Vec<_>>().chunks(32) {
@@ -187,6 +211,34 @@ fn snapshot(tree: &Tree, git_mode: bool, bazel: bool) -> Result<BTreeMap<String,
             );
         }
     }
+    Ok(src)
+}
+
+pub fn inventory(
+    root: &str,
+    git_mode: bool,
+    scope: Scope,
+) -> Result<(rattle_cover::survey::Survey, Vec<String>), String> {
+    let mut links = Vec::new();
+    let tree = if git_mode {
+        tree(root, scope, Some(&mut links))?
+    } else {
+        let path = Path::new(root);
+        if !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err("survey requires a directory or --git REV".into());
+        }
+        local(path, scope, Some(&mut links))?
+    };
+    links.sort();
+    let src = read_sources(&tree, git_mode)?;
+    Ok((
+        rattle_cover::survey::survey_files(&src, scope.bazel)?,
+        links,
+    ))
+}
+
+fn snapshot(tree: &Tree, git_mode: bool, bazel: bool) -> Result<BTreeMap<String, Review>, String> {
+    let src = read_sources(tree, git_mode)?;
     if bazel {
         rattle_cover::analyze_bazel_files(&src)
     } else {
@@ -209,7 +261,7 @@ pub fn scan(root: &Path, scope: Scope) -> Result<BTreeMap<String, Review>, Strin
             read(root)?,
         )]));
     }
-    let tree = local(root, scope)?;
+    let tree = local(root, scope, None)?;
     let reviews = snapshot(&tree, false, scope.bazel)?;
     Ok(reviews
         .into_iter()
@@ -250,7 +302,7 @@ fn affected(a: &Tree, b: &Tree) -> BTreeSet<String> {
 
 pub fn compare(before: &str, after: &str, from_git: bool, scope: Scope) -> Result<Diff, String> {
     let (mut a, mut b) = if from_git {
-        (tree(before, scope)?, tree(after, scope)?)
+        (tree(before, scope, None)?, tree(after, scope, None)?)
     } else {
         let (a, b) = (Path::new(before), Path::new(after));
         for path in [a, b] {
@@ -278,7 +330,7 @@ pub fn compare(before: &str, after: &str, from_git: bool, scope: Scope) -> Resul
             diff.compare(after, &read(a)?, &read(b)?)?;
             return Ok(diff);
         }
-        (local(a, scope)?, local(b, scope)?)
+        (local(a, scope, None)?, local(b, scope, None)?)
     };
     if !from_git && a.is_empty() && b.is_empty() {
         return Err("no .rt files to compare".into());

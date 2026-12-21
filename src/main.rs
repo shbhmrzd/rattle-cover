@@ -1,5 +1,6 @@
 mod compare;
 mod inputs;
+mod inventory;
 use rattle_cover::{
     review::Status,
     triage::{Gap, Tier},
@@ -12,6 +13,7 @@ const HELP: &str =
     "rattle-cover analyze [PATH] [--bazel] [--specs] [--json | --gaps-only] [--triage]
     [--fail-on-gap | --fail-on-priority]
 rattle-cover diff [--git] BEFORE AFTER [--bazel] [--specs] [--json | --markdown] [--fail-on POLICY]
+rattle-cover survey [PATH | --git REV] [--bazel] [--specs] [--json]
 Run rattle-cover diff --help for comparison policies.
 
 Review return values and mutable state in .rt contracts.
@@ -264,6 +266,7 @@ fn run() -> Result<u8, String> {
     match args.next().as_deref() {
         Some("analyze") => (),
         Some("diff") => return compare::run(args),
+        Some("survey") => return inventory::run(args),
         Some("--version" | "-V") => {
             println!("rattle-cover {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);

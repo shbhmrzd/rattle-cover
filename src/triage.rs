@@ -93,6 +93,10 @@ struct Uses<'a> {
 }
 
 impl Hints {
+    pub(crate) fn has_postcondition(&self) -> bool {
+        self.post
+    }
+
     pub(crate) fn collect(keys: &[String], post: bool, body: Words, lines: &[usize]) -> Self {
         let mut hints = Self {
             post,
