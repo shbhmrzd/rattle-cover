@@ -1,0 +1,9 @@
+from Prim.Native.Nat use ℕ
+from Rattle.counter.types use Counter
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Updates : Counter → Counter → Option ℕ → Type 0
+Updates before after none = after ≡ before
+Updates before after (some value) =
+    (after.owner ≡ before.owner) × (after.value ≡ value)

@@ -78,6 +78,7 @@ impl Expansion {
         args: &[String],
     ) {
         for arg in args {
+            self.protect_inputs(arg, fields, roots);
             let Some(closure) = self.callback(arg) else {
                 continue;
             };
@@ -103,7 +104,25 @@ impl Expansion {
             }
         }
     }
+    fn protect_inputs(&mut self, key: &str, fields: &Fields, roots: &mut BTreeSet<String>) {
+        // Constructors only accept simple paths, never other handles.
+        let inputs = self
+            .inputs(key)
+            .map(<[_]>::to_vec)
+            .or_else(|| self.variant(key).map(|(_, values)| values));
+        if let Some(inputs) = inputs {
+            for actual in inputs {
+                self.capture_path(actual, fields, roots);
+            }
+        }
+    }
+
     fn capture(&mut self, actual: String, fields: &Fields, roots: &mut BTreeSet<String>) {
+        self.protect_inputs(&actual, fields, roots);
+        self.capture_path(self.project(actual), fields, roots);
+    }
+
+    fn capture_path(&mut self, actual: String, fields: &Fields, roots: &mut BTreeSet<String>) {
         if fields
             .iter()
             .any(|(k, v)| *v == Evidence::Unknown && in_tree(k, &actual))
@@ -189,7 +208,11 @@ impl<'a> Catalog<'a> {
         fields: &Fields,
     ) -> Option<Vec<String>> {
         let env = (!frame.direct).then_some(&frame.env);
-        if !d.slots.iter().any(Option::is_some) {
+        if out.records.is_empty()
+            && d.arms.is_none()
+            && !d.slots.iter().any(Option::is_some)
+            && !tail.contains(&"(")
+        {
             return arguments(tail, env, fields);
         }
         let Some(items) = split(tail) else {
@@ -204,13 +227,34 @@ impl<'a> Catalog<'a> {
                     continue;
                 }
             }
+            if !matches!(d.slots.get(i + start), Some(Some(_)))
+                && (arg.first() == Some(&"(")
+                    || d.arms
+                        .as_ref()
+                        .is_some_and(|c| c.index + d.params.len() == i + start))
+            {
+                if let Some(v) = self.value(frame, arg, out, fields) {
+                    args.push(v);
+                    continue;
+                }
+                if let Some(handle) = out.constructor(
+                    outer(arg),
+                    &frame.env,
+                    d.arms
+                        .as_ref()
+                        .filter(|c| c.index + d.params.len() == i + start),
+                ) {
+                    args.push(handle);
+                    continue;
+                }
+            }
             let mut one = arguments(arg, env, fields)?;
             // An existing handle rejected for arity must not be forwarded
             // to a slot of another type as an ordinary path.
             if one.len() != 1 || one[0].starts_with("#fn:") {
                 return None;
             }
-            args.append(&mut one);
+            args.push(out.project(one.pop()?));
         }
         Some(args)
     }
@@ -230,9 +274,19 @@ impl<'a> Catalog<'a> {
             }
         }
         if w.first() != Some(&"λ") {
-            if let Some((target, tail)) = self.resolve(frame, w).filter(|(d, _)| !d.accessor) {
+            if let Some((target, tail)) = self.resolve(frame, w).filter(|(d, _)| d.predicate()) {
                 let mut given = frame.prefix(target);
-                given.extend(arguments(tail, Some(&frame.env), fields)?);
+                for arg in split(tail)? {
+                    if let Some(p) = self.value(frame, arg, out, fields) {
+                        given.push(p);
+                    } else {
+                        given.extend(
+                            arguments(arg, Some(&frame.env), fields)?
+                                .into_iter()
+                                .map(|p| out.project(p)),
+                        );
+                    }
+                }
                 if target.arity() != given.len() + arity {
                     return None;
                 }

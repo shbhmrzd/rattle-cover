@@ -72,6 +72,29 @@ def compare(lines, before, after, *, initial=468038, allow_changes=None):
     return rows, changes
 
 
+def stages(repo, baseline, intermediate, current, *, versions, initial, allowed):
+    """Compare two builds against the same baseline and independent CLI reports."""
+    files, links = inventory(repo)
+
+    def survey(directory, version):
+        binary = (directory / "rattle-cover").resolve()
+        actual = subprocess.check_output([binary, "--version"], text=True).strip()
+        require(actual == f"rattle-cover {version}", f"Wrong binary at {binary}")
+        return run(repo, binary, FLAGS + ["--signatures"], files, links)
+
+    before = survey(baseline, versions[0])
+
+    def match(directory, after):
+        lines = evidence(repo, baseline, directory, current / "deps")
+        return compare(lines, before, after, initial=initial, allow_changes=allowed)
+
+    control, earlier = match(intermediate, survey(intermediate, versions[1]))
+    after = survey(current, versions[1])
+    rows, changes = match(current, after)
+    require(rows.keys() == control.keys(), "Baseline functions changed")
+    return rows, changes, before, after, control, earlier
+
+
 def write_csv(dest, rows, baseline_column="unknown_v011"):
     columns = ("original", *LABELS, "unknown", "new_unknown", "state")
     with dest.open("w", newline="", encoding="utf-8") as out:
