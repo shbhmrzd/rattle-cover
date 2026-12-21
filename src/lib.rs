@@ -6,6 +6,8 @@ mod helpers;
 mod implication;
 mod lexer;
 mod modules;
+mod predicates;
+pub use predicates::Predicate;
 pub mod review;
 mod shapes;
 mod spec;
@@ -68,6 +70,10 @@ pub struct Function {
     pub specs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec_helper: Option<Helper>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub predicates: Vec<Predicate>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_unknowns: BTreeMap<String, usize>,
     #[serde(skip)]
     definitions: BTreeMap<String, Arc<str>>,
     #[serde(skip)]
@@ -409,6 +415,8 @@ fn parse_fn<'a>(
     let hints = triage::Hints::collect(&outputs.keys, post, &w[i..end], &tokens.lines[i..end]);
     let mut function = Function {
         spec_helper: None,
+        predicates: vec![],
+        resolved_unknowns: BTreeMap::new(),
         hints,
         contract,
         name,
@@ -421,6 +429,7 @@ fn parse_fn<'a>(
         definitions: outputs.definitions,
     };
     records.apply_helper(file, ret, &clauses, &mut function);
+    records.predicates.refine(file, &clauses, &mut function);
     local.inspect(
         &mut function,
         params,
@@ -496,12 +505,17 @@ fn scan<'a>(
 }
 
 /// Review a snapshot. Keys are slash-separated relative source paths.
-/// Only modules connected by declarations can share types. An explicitly
-/// supplied specs/Lib.antt is paired only with its sibling src/lib.rt.
+/// Only modules connected by declarations can share types. Supply files under
+/// specs/ to opt in to local predicates and record pattern helpers.
 pub fn analyze_files(
     sources: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Review>, String> {
-    analyze_snapshot(sources, bazel::Dependencies::new(), &BTreeMap::new(), None)
+    analyze_snapshot(
+        sources,
+        bazel::Dependencies::default(),
+        &BTreeMap::new(),
+        None,
+    )
 }
 
 /// Resolve literal local Bazel dependencies inside one source snapshot.
@@ -545,6 +559,9 @@ fn analyze_snapshot(
         ) {
             continue;
         }
+        if file.ends_with(".antt") {
+            continue;
+        }
         match lexer::lex(src) {
             Ok(t) => {
                 tokens.insert(file.clone(), t);
@@ -568,6 +585,7 @@ fn analyze_snapshot(
     }
     let mut index = Index::build(&words, deps);
     index.helpers = helpers;
+    index.predicates = predicates::Catalog::build(sources, &words, &index);
     // A vendored source outside a crate can have exactly one use as a
     // module. Resolve names there, keeping the original path in reports.
     let mut contexts = BTreeMap::new();
@@ -606,6 +624,6 @@ fn analyze_snapshot(
 pub fn analyze(source: &str) -> Result<Review, String> {
     let tokens = lexer::lex(source)?;
     let files = BTreeMap::from([("lib.rt".into(), tokens.words.as_slice())]);
-    let index = Index::build(&files, bazel::Dependencies::new());
+    let index = Index::build(&files, bazel::Dependencies::default());
     scan(&tokens, "lib.rt", &index, None)
 }

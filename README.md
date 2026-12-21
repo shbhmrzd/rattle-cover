@@ -29,6 +29,24 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Follow a whole-record predicate
+
+The [ledger contract](examples/ledger/src/lib.rt) says `ensures { specs.Cleared book.old book.new }`. Which fields can a caller rely on? Run the scanner on the crate so it can read the [predicate definition](examples/ledger/specs/Lib.antt).
+
+```sh
+cargo run --locked -- analyze examples/ledger --specs
+```
+
+```text
+book.new.balance mentioned
+book.new.id      preserved
+book.new.owner   unmentioned
+```
+
+The predicate sets a condition on the balance and preserves the ID. The implementation leaves the owner alone, but the contract makes no such promise. Without `--specs`, all three fields stay unknown. Add `--bazel` to [follow explicitly imported predicates](docs/analysis.md#whole-record-predicates).
+
+On the [pinned Rattle repository](docs/predicate-coverage.md), v0.11 reclassified **142,029 of 610,067 unknown pairs (23.3%)**. Of those, 17,538 are preserved, 31,285 are mentioned and 93,206 have no detected reference. These are syntactic observations. Review the contract before treating an omission as a problem.
+
 ## Inspect mutable state
 
 v0.10 analyzes **10,346 of the 10,541 signatures** previously skipped for unsupported mutable types or models. In [the matched comparison](docs/mutable-coverage.md), 5,200 have a recognized postcondition and 2,226 explicitly reference final state or IO. See [what the scanner can resolve](docs/analysis.md#mutable-state-resolution).
@@ -60,7 +78,7 @@ cargo run --locked -- analyze examples/meter --specs
 
 With `--specs`, the scanner sees the helper read `result.units` and ignore `result.reading`. If callers rely on the original reading, consider `ensures { result.reading ≡ reading }`.
 
-Use `--specs` on a crate or workspace directory containing both `src/lib.rt` and `specs/Lib.antt`. It also works with `diff --git`. The scanner reads a [limited set of helper definitions](docs/analysis.md#local-spec-helpers) and never runs them.
+Use `--specs` on a crate or workspace directory containing both `src/lib.rt` and `specs/Lib.antt`. It also works with `diff --git`. The scanner reads [pattern helpers](docs/analysis.md#local-spec-helpers) and [record predicates](docs/analysis.md#whole-record-predicates) without executing them.
 
 ## Decide which omissions to review first
 
@@ -183,7 +201,7 @@ For each supported function, the scanner collects result fields and the final st
 | Label | What the scanner found |
 | --- | --- |
 | `selector` | The field selects an outcome, as in `result.ok ≡ true`. |
-| `preserved` | A mutable field or parent record is equated to its own old value. |
+| `preserved` | A mutable field or parent record equals its own old value, including a field copied unchanged by a supported record update. |
 | `equality` | A field is equated to an expression without other recognized outputs, directly or via a supported quantified equality. |
 | `mentioned` | The field appears in a recognized clause, for example a bound. |
 | `conditional` | An input guard limits the reference. Check the listed conditions before relying on it. |

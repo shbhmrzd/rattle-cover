@@ -1,0 +1,8 @@
+from Rattle.ledger.types use Ledger
+from std.Path use ◌≡◌
+
+
+abbrev pub Cleared : Ledger → Ledger → Type 0
+Cleared before after =
+    (after.id ≡ before.id)
+    × (after.balance ≡ 0)

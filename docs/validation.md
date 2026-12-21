@@ -1,16 +1,31 @@
 # Checking against Anthropic’s examples
 
-## Mutable state comparison
+## Whole-record comparison
 
-The [v0.10 comparison](mutable-coverage.md) uses Python 3.9 or later and the same upstream Git revision for both binaries. From the rattle-cover checkout, use a sibling Rattle clone containing the commit.
+The [v0.11 report](predicate-coverage.md) compares the same 610,067 unknown pairs on the pinned upstream revision. Use Python 3.9 or later, Git and stable Rust. From this repository, run the following with a sibling clone of Rattle.
 
 ```sh
 git clone https://github.com/anthropics/rattle.git ../rattle
 cargo build --release --locked
 cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev a58a4e9509ad8f46819d92941e568867e35b1f08 --root target/v10 rattle-cover
+python3 -B scripts/check_predicates.py ../rattle --baseline target/v10/bin/rattle-cover \
+  --report target/predicate-coverage.md --csv target/predicate-coverage.csv
+cmp docs/predicate-coverage.md target/predicate-coverage.md
+```
+
+The script reads Git blobs and checks both inventories, including the two expected malformed inputs. It requires identical analyzed and skipped declarations. For each matched function, the original unknown count must equal the three transition counts plus the remaining unknowns. Referenced, conditional, unmentioned and mutable-state counts are checked separately. The CSV includes every function with an original unknown. Sort by `unknown_v011` to find large unresolved records, or filter `preserved` for explicit frame conditions.
+
+## Mutable state comparison
+
+The [v0.10 comparison](mutable-coverage.md) uses Python 3.9 or later and the same upstream Git revision for both binaries. From the rattle-cover checkout, use a sibling Rattle clone containing the commit.
+
+```sh
+# Reuse the upstream clone and v0.10 binary from the whole-record comparison
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
   --rev 0bd465f79ddf0a99190d67bbe6faa4f45e676c16 --root target/v09 rattle-cover
 python3 -B scripts/check_mutable.py ../rattle --baseline target/v09/bin/rattle-cover \
-  --report target/mutable-coverage.md --csv target/mutable-coverage.csv
+  --binary target/v10/bin/rattle-cover --report target/mutable-coverage.md --csv target/mutable-coverage.csv
 cmp docs/mutable-coverage.md target/mutable-coverage.md
 ```
 

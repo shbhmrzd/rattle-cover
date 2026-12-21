@@ -6,7 +6,7 @@
 
 The same module lookup and optional `--bazel` and `--specs` rules apply as in `analyze`. The scanner builds one shared index, excluding files that fail tokenization. A later signature scan error discards that file’s findings. Its indexed types can still supply context to other files. Missing context can cause additional skips.
 
-`survey --json` emits schema version 1. Add `--signatures` for an optional `signatures` list on each file with analyzed functions. Each row includes `name`, declaration `line`, a `postcondition` flag and the four evidence totals. `state_pairs` counts mutable and IO pairs, excluding returned loans. `state_referenced` counts the subset with a reference, excluding conditional evidence. Use the file, name and line together to match declarations on identical sources. Lines can move between revisions.
+`survey --json` emits schema version 1. Add `--signatures` for an optional `signatures` list on each file with analyzed functions. Each row includes `name`, declaration `line`, a `postcondition` flag and the four evidence totals. `state_pairs` counts mutable and IO pairs, excluding returned loans. `state_referenced` counts the subset with a reference, excluding conditional evidence. Use the file, name and line together to match declarations on identical sources. Lines can move between revisions. When predicate resolution reclassifies an unknown, the optional `resolved_unknowns` map counts the transitions by destination label.
 
 Use `files[path].counts` to locate problems and `files[path].skipped` for names, line numbers and reasons when present. The top-level `counts` sums the successful file rows. `errors` maps failed paths to diagnostics. `symlinks` lists skipped links. `source_paths` counts regular files and links, `regular_files` includes failures, `scanned_files` excludes failures and `files_with_functions` counts reports containing at least one analyzed function.
 
@@ -108,6 +108,26 @@ Two narrow quantified forms are recognized in written postconditions and support
 - `(P : Bool → Type 0) → P flag → P result` mentions a single tracked result. The predicate must be the same on both sides. This label does not infer equality or distribute the predicate over hidden fields.
 
 Extra hypotheses, shadowed binders, ambiguous output selectors and opaque whole-record predicates can still produce unknowns.
+
+## Whole-record predicates
+
+Run `rattle-cover analyze examples/ledger --specs`. The contract passes both versions of a ledger to [`Cleared`](../examples/ledger/specs/Lib.antt). With no definition available, the three final fields are unknown. Following the named arguments produces three different answers.
+
+| Path | Label | Evidence in the definition |
+| --- | --- | --- |
+| `book.new.id` | preserved | `after.id ≡ before.id` |
+| `book.new.balance` | mentioned | `after.balance ≡ 0` reads the final balance |
+| `book.new.owner` | unmentioned | Neither conjunct refers to the owner |
+
+The predicate pass only refines **unknown** paths under an expanded result or mutable post-state record. It requires a single unconditional outcome and written `ensures` clauses. Direct evidence takes priority. A mention inside a predicate does not establish its meaning. For instance, `length after.items ≡ length before.items` reads the items but does not preserve their contents.
+
+- With `--specs`, use a crate or workspace directory containing `src/lib.rt` or `src/main.rt` and `specs/Lib.antt`. Local calls such as `specs.Cleared` can also follow public submodules. The scanner reads regular AnTT files under `specs/` within the snapshot. Symlinked specifications are skipped.
+- Add `--bazel` to resolve explicit `from Rattle.pkg.specs.Check use Valid as P` or `use Rattle.pkg.specs.Check as C` imports in file-level ghost blocks and AnTT modules. The package must match the current target or a direct literal build dependency. Ambiguous names and missing edges remain unresolved.
+- Supported declarations are public single equations returning `Type` with named arguments and record predicates with public fields. The scanner substitutes complete argument paths through conjunctions and nested predicate calls. It recognizes simple unary field selectors on either side of an equality. It assumes well-typed inputs and does no type checking or evaluation.
+- Matching old and new projections of the same argument imply syntactic preservation, in either order. In `new ≡ record old { p.a = value }`, unchanged siblings are preserved if all overrides map to distinct, nonoverlapping paths. The update alone leaves `p.a` unknown.
+- An opaque use of the entire record blocks omission findings for its descendants. Passing a nested record to an opaque predicate protects that subtree. Guarded reads do not establish unconditional references. At least one unconditional observation is required before inferring omissions. Pattern equations, implicit module parameters, multiple outcomes, specification triples and complex arguments can prevent expansion. The pass gives up on recursion beyond 12 levels or 128 calls per function.
+
+In analysis JSON, `predicates` gives the source path, name and definition line for the expansion. The optional `resolved_unknowns` counts preserved, mentioned and unmentioned pairs recovered by this pass. Both fields are absent when nothing changed. Predicate bodies stay out of reports. With `diff --specs`, editing a used definition can trigger review even when the caller and its labels are unchanged. Comment and line shifts alone do not trigger this check.
 
 ## Local spec helpers
 

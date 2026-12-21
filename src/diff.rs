@@ -202,6 +202,8 @@ impl Diff {
             if let (Some(a), Some(b)) = (a, b) {
                 if self.findings.len() == start && crate::helpers::changed(a, b) {
                     self.add(row(Level::Review, "referenced spec helper changed"));
+                } else if self.findings.len() == start && crate::predicates::changed(a, b) {
+                    self.add(row(Level::Review, "referenced record predicate changed"));
                 } else if self.findings.len() == start && a.definitions != b.definitions {
                     self.add(row(Level::Review, "logical output model changed"));
                 } else if self.findings.len() == start && a.trait_members != b.trait_members {

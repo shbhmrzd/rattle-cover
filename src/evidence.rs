@@ -22,14 +22,14 @@ pub(super) fn projection(w: Words) -> Option<String> {
     (path_end(w, 0) == w.len()).then(|| w.join(""))
 }
 
-fn in_tree(key: &str, path: &str) -> bool {
+pub(crate) fn in_tree(key: &str, path: &str) -> bool {
     key == path
         || key
             .strip_prefix(path)
             .is_some_and(|tail| tail.starts_with('.'))
 }
 
-fn mark_tree(fields: &mut Fields, path: &str, value: Evidence) {
+pub(crate) fn mark_tree(fields: &mut Fields, path: &str, value: Evidence) {
     for (key, old) in fields.iter_mut() {
         if in_tree(key, path) {
             *old = (*old).max(value);
@@ -69,7 +69,7 @@ pub(super) fn references(fields: &mut Fields, term: Words, evidence: Evidence) -
     found
 }
 
-fn preserved(new: &str, old: &str) -> bool {
+pub(crate) fn preserved(new: &str, old: &str) -> bool {
     let mut a = new.split('.');
     let mut b = old.split('.');
     let root = a.next();

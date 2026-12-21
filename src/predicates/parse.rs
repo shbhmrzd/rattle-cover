@@ -1,0 +1,297 @@
+//! The subset of AnTT that can expose a record's projections without evaluation.
+use super::{ident, Definition, Import, Imports, Module, Predicate};
+use crate::{bazel::Dependencies, find_top, lexer, next, Words};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn package(root: &str) -> Option<&str> {
+    root.strip_suffix("src/lib.rt")
+        .or_else(|| root.strip_suffix("src/main.rt"))
+        .filter(|dir| dir.is_empty() || dir.ends_with('/'))
+}
+
+// Import by the caller's literal build edges. Matching a module name in
+// another workspace, or guessing by predicate name, would be unsound.
+pub(super) fn import<'a>(w: &[&'a str], root: &str, deps: &Dependencies, into: &mut Imports<'a>) {
+    let w = w.strip_prefix(&["pub"]).unwrap_or(w);
+    let resolve = |module: &[&str]| {
+        let ["Rattle", ".", name, ".", "specs", tail @ ..] = module else {
+            return None;
+        };
+        let own = deps.names.get(root).is_some_and(|n| n == name);
+        let external = deps.edges.get(root).and_then(|d| d.get(*name));
+        let entry = match (own, external) {
+            (true, None) => root,
+            (false, Some(other)) => other,
+            _ => return None,
+        };
+        let mut path = format!("{}specs/", package(entry)?);
+        if tail.is_empty() {
+            path.push_str("Lib");
+        }
+        for pair in tail.chunks(2) {
+            let [".", part] = pair else { return None };
+            if !ident(part) {
+                return None;
+            }
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            path.push_str(part);
+        }
+        Some(format!("{path}.antt"))
+    };
+    if let ["use", target @ ..] = w {
+        let (module, alias) = match target {
+            [module @ .., "as", alias] => (module, *alias),
+            [.., last] => (target, *last),
+            [] => return,
+        };
+        into.entry(alias)
+            .and_modify(|x| *x = None)
+            .or_insert_with(|| resolve(module).map(Import::Module));
+        return;
+    }
+    let ["from", rest @ ..] = w else { return };
+    let Some(pos) = rest.iter().position(|s| *s == "use") else {
+        return;
+    };
+    let path = resolve(&rest[..pos]);
+    for part in rest[pos + 1..].split(|s| *s == ",") {
+        let (name, alias) = match part {
+            [n] => (*n, *n),
+            [n, "as", a] => (*n, *a),
+            [.., "as", a] => ("", *a),
+            _ => continue,
+        };
+        let link = path
+            .as_ref()
+            .filter(|_| ident(name))
+            .map(|p| Import::Member(p.clone(), name));
+        into.entry(alias).and_modify(|x| *x = None).or_insert(link);
+    }
+}
+
+struct Row<'a> {
+    line: usize,
+    indent: usize,
+    words: Vec<&'a str>,
+}
+
+// An equation continues on indented lines. A record's indented entries
+// are instead separate claims, each with its own continuation lines.
+fn rows(src: &str) -> Option<Vec<Row<'_>>> {
+    let tokens = lexer::spec(src).ok()?;
+    let indents: Vec<_> = src
+        .lines()
+        .map(|s| s.len() - s.trim_start().len())
+        .collect();
+    let mut rows: Vec<Row> = Vec::new();
+    for (word, line) in tokens.words.into_iter().zip(tokens.lines) {
+        if rows.last().is_none_or(|r| r.line != line) {
+            rows.push(Row {
+                line,
+                indent: *indents.get(line - 1)?,
+                words: vec![],
+            });
+        }
+        rows.last_mut()?.words.push(word);
+    }
+    Some(rows)
+}
+
+fn joined<'a>(rows: &[Row<'a>]) -> Vec<&'a str> {
+    rows.iter().flat_map(|r| r.words.iter().copied()).collect()
+}
+
+fn balanced(w: Words) -> bool {
+    let mut depth = 0i32;
+    for token in w {
+        match *token {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            _ => (),
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
+    !w.is_empty() && depth == 0
+}
+
+fn binders<'a>(mut w: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut vars = Vec::new();
+    while !w.is_empty() {
+        if w[0] != "(" || !balanced(w) {
+            return None;
+        }
+        let end = next(w, 0);
+        let group = w.get(1..end.checked_sub(1)?)?;
+        let colon = group.iter().position(|t| *t == ":")?;
+        if colon == 0 || group.len() <= colon + 1 {
+            return None;
+        }
+        vars.extend_from_slice(&group[..colon]);
+        w = &w[end..];
+    }
+    Some(vars)
+}
+
+fn arity(mut ty: Words) -> Option<usize> {
+    let mut n = 0;
+    while let Some(at) = find_top(ty, "→") {
+        if at == 0 {
+            return None;
+        }
+        n += binders(&ty[..at]).map_or(1, |b| b.len());
+        ty = &ty[at + 1..];
+    }
+    matches!(ty, ["Type", _]).then_some(n)
+}
+
+fn record<'a>(
+    header: &[&'a str],
+    mut fields: &[Row<'a>],
+) -> Option<(Vec<&'a str>, Vec<Vec<&'a str>>)> {
+    let [args @ .., ":", "Type", _, "where"] = header else {
+        return None;
+    };
+    let params = binders(args)?;
+    let mut terms = Vec::new();
+    let indent = fields.first()?.indent;
+    while let Some(row) = fields.first() {
+        if row.indent != indent {
+            return None;
+        }
+        let n = 1 + fields[1..].iter().take_while(|r| r.indent > indent).count();
+        let field = joined(&fields[..n]);
+        let at = field.iter().position(|s| *s == ":")?;
+        if at < 2
+            || field[0] != "pub"
+            || field[1..at].iter().enumerate().any(|(i, s)| {
+                if i % 2 == 0 {
+                    !ident(s) || params.contains(s)
+                } else {
+                    *s != "-"
+                }
+            })
+        {
+            return None;
+        }
+        terms.push(field[at + 1..].to_vec());
+        fields = &fields[n..];
+    }
+    Some((params, terms))
+}
+
+pub(super) fn parse<'a>(
+    path: &str,
+    src: &'a str,
+    root: &str,
+    deps: &Dependencies,
+) -> Option<Module<'a>> {
+    let rows = rows(src)?;
+    let mut declarations = BTreeMap::<_, usize>::new();
+    let mut top = vec![];
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| r.indent == 0) {
+        top.push(i);
+        let words = r.words.strip_prefix(&["abbrev"]).unwrap_or(&r.words);
+        let words = words.strip_prefix(&["pub"]).unwrap_or(words);
+        let name = match words {
+            ["record" | "data", name, ..] | [name, ..] => *name,
+            _ => continue,
+        };
+        *declarations.entry(name).or_default() += 1;
+    }
+    top.push(rows.len());
+    let mut module = Module::default();
+    for (i, range) in top.windows(2).enumerate() {
+        let block = &rows[range[0]..range[1]];
+        let first = &block[0];
+        let words = first
+            .words
+            .strip_prefix(&["abbrev"])
+            .unwrap_or(&first.words);
+        if let ["pub", "mod", child] = words {
+            module.children.insert(*child);
+            continue;
+        }
+        if matches!(words, ["from" | "use", ..] | ["pub", "from" | "use", ..]) {
+            import(&joined(block), root, deps, &mut module.imports);
+            continue;
+        }
+        let (name, params, terms, source, accessor) = match words {
+            ["pub", "record", name, rest @ ..] if declarations.get(name) == Some(&1) => {
+                let Some(start) = block.iter().position(|r| r.words.last() == Some(&"where"))
+                else {
+                    continue;
+                };
+                let mut header = rest.to_vec();
+                header.extend(joined(&block[1..=start]));
+                let Some((params, terms)) = record(&header, &block[start + 1..]) else {
+                    continue;
+                };
+                (*name, params, terms, joined(block), false)
+            }
+            ["pub", name, ":", ..] if declarations.get(name) == Some(&2) => {
+                let Some(&end) = top.get(i + 2) else { continue };
+                let header = joined(block);
+                let eq = joined(&rows[range[1]..end]);
+                if !balanced(&header) || eq.first() != Some(name) {
+                    continue;
+                }
+                let Some(at) = eq.iter().position(|s| *s == "=") else {
+                    continue;
+                };
+                let Some(vars) = eq.get(1..at) else { continue };
+                let sig = header.iter().position(|s| *s == ":").unwrap();
+                let ty = &header[sig + 1..];
+                // A plain selector is useful on the two sides of an equality.
+                // Never treat a value-producing helper as a predicate.
+                let accessor = matches!(ty,[input,"→",output] if ident(input)&&ident(output))
+                    && vars.len() == 1
+                    && eq.get(at + 1) == vars.first()
+                    && eq.get(at + 2) == Some(&".")
+                    && super::path(&eq[at + 1..], None)
+                        .is_some_and(|(_, n)| n == eq.len() - at - 1);
+                if !accessor && arity(ty) != Some(vars.len()) {
+                    continue;
+                }
+                (
+                    *name,
+                    vars.to_vec(),
+                    vec![eq[at + 1..].to_vec()],
+                    joined(&rows[range[0]..end]),
+                    accessor,
+                )
+            }
+            _ => continue,
+        };
+        let mut unique = BTreeSet::new();
+        if !ident(name)
+            || params.is_empty()
+            || params.len() > 32
+            || !params.iter().all(|p| ident(p) && unique.insert(*p))
+            || !terms
+                .iter()
+                .all(|t| balanced(t) && find_top(t, "=").is_none())
+        {
+            continue;
+        }
+        let origin = Predicate {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            line: first.line,
+            definition: source.join(" ").into(),
+        };
+        module.defs.insert(
+            name,
+            Definition {
+                params,
+                terms,
+                origin,
+                accessor,
+            },
+        );
+    }
+    Some(module)
+}

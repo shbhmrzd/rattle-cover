@@ -62,7 +62,8 @@ impl Module<'_> {
 pub(crate) struct Index<'a> {
     pub helpers: BTreeMap<String, crate::helpers::Table>,
     modules: BTreeMap<String, Module<'a>>,
-    dependencies: crate::bazel::Dependencies,
+    pub(crate) dependencies: crate::bazel::Dependencies,
+    pub(crate) predicates: crate::predicates::Catalog<'a>,
     parents: BTreeMap<String, Option<String>>,
     models: BTreeMap<(String, &'a str), Option<Model>>,
 }
@@ -419,7 +420,7 @@ impl<'a> Index<'a> {
         self.modules.insert(file.into(), m);
     }
 
-    fn root<'s>(&'s self, file: &'s str) -> Option<&'s str> {
+    pub(crate) fn root<'s>(&'s self, file: &'s str) -> Option<&'s str> {
         let mut root = file;
         let mut seen = BTreeSet::new();
         while let Some(parent) = self.parents.get(root) {
@@ -481,7 +482,7 @@ impl<'a> Index<'a> {
                     if !external || m.defs.contains_key(key) {
                         return None;
                     }
-                    self.dependencies.get(self.root(file)?)?.get(key)?
+                    self.dependencies.edges.get(self.root(file)?)?.get(key)?
                 }
             }
         };

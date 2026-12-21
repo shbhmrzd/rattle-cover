@@ -4,7 +4,11 @@ use crate::{next, shapes::parts};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Files = BTreeMap<String, String>;
-pub(crate) type Dependencies = BTreeMap<String, BTreeMap<String, String>>;
+#[derive(Default)]
+pub(crate) struct Dependencies {
+    pub edges: BTreeMap<String, BTreeMap<String, String>>,
+    pub names: BTreeMap<String, String>,
+}
 
 struct Rule {
     name: String,
@@ -189,8 +193,12 @@ pub(crate) fn connections(files: &Files) -> Dependencies {
             packages.insert(dir, (r, root, workspace(files, dir)));
         }
     }
-    let mut edges = Dependencies::new();
+    let mut deps = Dependencies::default();
     for (caller, root, prefix) in packages.values() {
+        deps.names.insert(
+            root.clone(),
+            caller.name.split('.').next().unwrap_or_default().to_owned(),
+        );
         let mut seen = BTreeSet::new();
         for dep in &caller.deps {
             let Some((package, target)) = label(dep) else {
@@ -204,7 +212,7 @@ pub(crate) fn connections(files: &Files) -> Dependencies {
                 continue;
             }
             let key = target.split('.').next().unwrap_or_default();
-            let names = edges.entry(root.clone()).or_default();
+            let names = deps.edges.entry(root.clone()).or_default();
             if !seen.insert(key) {
                 names.remove(key);
             } else {
@@ -212,5 +220,5 @@ pub(crate) fn connections(files: &Files) -> Dependencies {
             }
         }
     }
-    edges
+    deps
 }

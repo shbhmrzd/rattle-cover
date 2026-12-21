@@ -1,0 +1,12 @@
+// The implementation also keeps the owner. Does the contract say so?
+pub struct Ledger {
+    pub id: u64,
+    pub balance: u64,
+    pub owner: u64,
+}
+
+pub fn clear(book: &mut Ledger)
+    ensures { specs.Cleared book.old book.new }
+{
+    book.balance = 0;
+}
