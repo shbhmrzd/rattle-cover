@@ -129,7 +129,7 @@ fn type_end_at(w: Words, mut i: usize, depth: usize) -> Option<usize> {
     }
 }
 
-fn primitive(t: &str) -> bool {
+pub(crate) fn primitive(t: &str) -> bool {
     matches!(
         t,
         "bool"

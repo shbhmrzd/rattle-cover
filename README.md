@@ -50,6 +50,23 @@ On [86 upstream files](docs/triage.md), v0.6 found **3 preservation candidates**
 
 Use `--fail-on-priority` to exit 1 for priority items alone. For a pull request, keep using `diff --fail-on regression`. A snapshot can lose the last guarantee for a function without showing any priority items. [See the deletion experiment](docs/validation.md#reviewing-omissions).
 
+## Read a candidate clause
+
+v0.7 takes a closer look at the [eight review cases](docs/review.md). Three have candidate clauses, two have explanations for the omission, and three still need the author's judgment. The counts and exit policies from v0.6 stay visible.
+
+In [the quota example](examples/review.rt), `extend` accepts a higher limit and ignores a lower one. Its contract protects current usage. Run the following to inspect the missing limit guarantee.
+
+```sh
+cargo run --locked -- analyze examples/review.rt --triage
+```
+
+```text
+Candidate (line 11) · A single guarded assignment can keep the old value or take the argument.
+If required by callers, consider `ensures { (q.new.limit ≡ q.old.limit) ⊎ (q.new.limit ≡ requested) }`
+```
+
+The clause rules out an unrelated third limit. It leaves open when to accept the request. A caller relying on a nondecreasing quota would need a stronger promise. The tool leaves the source untouched.
+
 ## Review a logical value
 
 In [the timer example](examples/logical.rt), a `Timer` stores minutes and seconds. Its `Model` presents a single elapsed time to callers. The `reset` contract promises zero on success. When the timer is disabled, the implementation leaves it untouched. Does the contract promise that too?
