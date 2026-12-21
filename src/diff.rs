@@ -69,11 +69,17 @@ fn classify(old: Option<Evidence>, new: Option<Evidence>) -> Option<(Level, &'st
         (_, Some(Unmentioned)) => (Regression, "no explicit reference on this outcome"),
         (None, Some(_)) => return None,
         (Some(Unmentioned), _) => (Improvement, "previously missing reference added"),
-        (Some(Preserved), Some(Equality | Mentioned)) => {
+        (Some(Mentioned), Some(Conditional)) => (Regression, "reference is now conditional"),
+        (Some(Conditional), Some(Mentioned)) => (Improvement, "reference no longer conditional"),
+        (Some(Preserved), Some(Equality | Mentioned | Conditional)) => {
             (Regression, "explicit preservation no longer found")
         }
-        (Some(Equality), Some(Mentioned)) => (Regression, "direct equality no longer found"),
-        (Some(Mentioned), Some(Equality | Preserved)) => (Improvement, "direct equality added"),
+        (Some(Equality), Some(Mentioned | Conditional)) => {
+            (Regression, "direct equality no longer found")
+        }
+        (Some(Mentioned | Conditional), Some(Equality | Preserved)) => {
+            (Improvement, "direct equality added")
+        }
         _ => (Review, "kind of evidence changed"),
     })
 }
@@ -160,9 +166,29 @@ impl Diff {
                 for field in keys {
                     let left = previous.and_then(|p| p.fields.get(field)).copied();
                     let right = target.fields.get(field).copied();
-                    if let Some((level, reason)) = classify(left, right) {
+                    let lost = match (
+                        previous.and_then(|b| b.conditions.get(field)),
+                        target.conditions.get(field),
+                    ) {
+                        (Some(old), Some(new))
+                            if left == Some(Evidence::Conditional) && left == right =>
+                        {
+                            old.difference(new).cloned().collect::<Vec<_>>()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let change = if lost.is_empty() {
+                        classify(left, right)
+                    } else {
+                        Some((Level::Regression, "input condition removed or changed"))
+                    };
+                    if let Some((level, reason)) = change {
                         self.add(Finding {
-                            condition: Some(guard.into()),
+                            condition: Some(if lost.is_empty() {
+                                guard.into()
+                            } else {
+                                format!("{guard} / removed {}", lost.join(", "))
+                            }),
                             field: Some(field.clone()),
                             before: left,
                             after: right,
@@ -174,7 +200,9 @@ impl Diff {
                 }
             }
             if let (Some(a), Some(b)) = (a, b) {
-                if self.findings.len() == start && a.definitions != b.definitions {
+                if self.findings.len() == start && crate::helpers::changed(a, b) {
+                    self.add(row(Level::Review, "referenced spec helper changed"));
+                } else if self.findings.len() == start && a.definitions != b.definitions {
                     self.add(row(Level::Review, "logical output model changed"));
                 } else if self.findings.len() == start && a.trait_members != b.trait_members {
                     self.add(row(

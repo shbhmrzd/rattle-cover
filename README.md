@@ -29,6 +29,21 @@ cargo run --locked -- diff examples/state_fixed.rt examples/state.rt
 cargo run --locked -- analyze examples --gaps-only
 ```
 
+## Investigate unknowns
+
+v0.8 classified **8 of the 10 previously unknown pairs** on the same 86 upstream files. A separate run with one matching spec file classified the last two, revealing one additional omission. See the [ten-case breakdown](docs/unknowns.md).
+
+Try the [meter example](examples/meter/src/lib.rt). The contract promises one unit. Without the [helper definition](examples/meter/specs/Lib.antt), either field could contribute to that calculation.
+
+```sh
+cargo run --locked -- analyze examples/meter
+cargo run --locked -- analyze examples/meter --specs
+```
+
+With `--specs`, the scanner sees the helper read `result.units` and ignore `result.reading`. If callers rely on the original reading, consider `ensures { result.reading ≡ reading }`.
+
+Use `--specs` on a crate or workspace directory containing both `src/lib.rt` and `specs/Lib.antt`. It also works with `diff --git`. The scanner reads a [limited set of helper definitions](docs/analysis.md#local-spec-helpers) and never runs them.
+
 ## Decide which omissions to review first
 
 For a project with many unspecified outputs, start with a short list.
@@ -138,10 +153,10 @@ rattle-cover diff --git "$base" HEAD --fail-on regression
 | Diff policy | Fails on |
 | --- | --- |
 | `--fail-on never` (default) | Only input or analysis errors |
-| `--fail-on regression` | A new unmentioned field, a direct equality reduced to a mention, or explicit preservation lost to a different equality or a mention |
+| `--fail-on regression` | A new unmentioned field, lost preservation, a weakened equality, an unconditional reference becoming conditional, or a previously recorded input guard disappearing |
 | `--fail-on review` | All regressions plus uncertain changes such as a deleted outcome, removed function or an edited predicate with identical field labels |
 
-Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. Without `--bazel`, a Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
+Exit code **0** means the selected policy passed, **1** means a finding met the threshold and **2** means an input or analysis error. Without `--bazel` or `--specs`, a Git diff with no changed `.rt` files succeeds. A nonempty comparison with no supported functions on either side exits 2. Check the skipped and unknown counts before relying on a report.
 
 ## How it works
 
@@ -151,8 +166,9 @@ For each supported function, the scanner collects result fields and the final st
 | --- | --- |
 | `selector` | The field selects an outcome, as in `result.ok ≡ true`. |
 | `preserved` | A mutable field or parent record is equated to its own old value. |
-| `equality` | A direct equality relates a field to an expression without other recognized outputs. |
+| `equality` | A field is equated to an expression without other recognized outputs, directly or via a supported quantified equality. |
 | `mentioned` | The field appears in a recognized clause, for example a bound. |
+| `conditional` | An input guard limits the reference. Check the listed conditions before relying on it. |
 | `unknown` | An opaque or unsupported expression may refer to the field. |
 | `unmentioned` | No explicit reference was found on this outcome. Check whether the omission is intentional. |
 

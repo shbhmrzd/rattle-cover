@@ -13,7 +13,7 @@ fn report_is_json_and_informational_by_default() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["schema_version"], 2);
     assert_eq!(r["summary"]["gaps"], 5);
-    assert_eq!(r["summary"]["functions"], 9);
+    assert_eq!(r["summary"]["functions"], 10);
     assert_eq!(
         r["files"][0]["functions"][0]["branches"][0]["fields"]["result.1"],
         "unmentioned"
@@ -70,4 +70,16 @@ fn logical_timer_fixture_exposes_only_the_rejected_state() {
     assert!(text.contains("result ≡ false  t.new unmentioned (Model only)"));
     assert!(!text.contains("minutes"));
     assert!(text.contains("Unmentioned 1"));
+}
+
+#[test]
+fn meter_example_distinguishes_missing_context_from_an_ignored_field() {
+    let raw = run(&["analyze", "examples/meter", "--json"]);
+    let scan: serde_json::Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(scan["summary"]["unknown"], 2);
+    let linked = run(&["analyze", "examples/meter", "--specs", "--gaps-only"]);
+    assert!(linked.status.success());
+    let text = String::from_utf8(linked.stdout).unwrap();
+    assert!(text.contains("result.reading unmentioned"));
+    assert!(!text.contains("result.units unmentioned"));
 }

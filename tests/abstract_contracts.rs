@@ -234,11 +234,11 @@ fn unsupported_post_binders_are_skipped() {
 }
 
 #[test]
-fn indirect_quantified_post_remains_unknown() {
+fn reflexive_quantified_post_recovers_whole_record_equality() {
     let f = one("struct Point{x:u8} impl Point{ fn copy(self)->Self
         spec { λ run. partial (λ _ _. any_effects) (λ _ _. ⊤) run
                (λ _ self result. (other : Self) → other ≡ self → other ≡ result) } {} }");
-    assert_eq!(f.branches[0].fields["result.x"], Unknown);
+    assert_eq!(f.branches[0].fields["result.x"], Equality);
 }
 
 #[test]

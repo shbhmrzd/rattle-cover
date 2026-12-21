@@ -64,6 +64,27 @@ Conditions of the form `result.ok ≡ true → ...` or `state.new.status ≡ 0 �
 
 The scanner tokenizes a subset of Rattle and AnTT. Use spaced operators, as in the examples. Whitespace can affect AnTT names. The scanner cannot evaluate ghost code, follow arbitrary proof terms, prove that an outcome is reachable or reconstruct all effects of the function body. It can produce both misses and false alarms.
 
+## Conditional and quantified evidence
+
+An implication whose premise tests an input can refer to an output on only some calls. A supported comparison or `specs.Predicate` applied to an input followed by a direct output equality gives the label `conditional`. The scanner also handles conjunctions of these implications. It keeps the input tests for each field in the existing outcome, without assuming that they cover every possible input. An unconditional equality still takes precedence.
+
+For example, `specs.IsNan value → result ≡ 2047` promises an exponent under a condition. Turning unconditional evidence into conditional evidence or removing a recorded guard is a regression. Guards are compared syntactically. Rephrasing a guard can require review even if the two expressions are equivalent. A conditional reference alone does not trigger `--fail-on-gap`.
+
+Two narrow quantified forms are recognized in written postconditions and supported spec triples.
+
+- `(y : T) → y ≡ x → y ≡ result` gives an equality on the returned record and its tracked fields. The binder must be fresh and `x` must be a by-value input. Either equality may be reversed. Choosing `y` equal to `x` satisfies the premise.
+- `(P : Bool → Type 0) → P flag → P result` mentions a single tracked result. The predicate must be the same on both sides. This label does not infer equality or distribute the predicate over hidden fields.
+
+Extra hypotheses, shadowed binders, ambiguous output selectors and opaque whole-record predicates can still produce unknowns.
+
+## Local spec helpers
+
+`--specs` pairs each `src/lib.rt` only with the same crate's `specs/Lib.antt` under the given directory or committed Git tree. It works alongside `--bazel`. Direct file arguments cannot load this extra context. For the Rust API, pass both paths in the input map to `analyze_files` or `analyze_bazel_files`.
+
+For a clause like `specs.units result ≡ 1`, the scanner looks for a public unary helper from a local record to `ℕ`. The next nonempty line must be its single equation using `make` in field order. The right side may use names and a final addition of a numeral. Named arguments must appear on the right and count as mentions. Only an explicit wildcard exposes a missing field. A separate direct field equality can cover it.
+
+This is a source-level use check. It does not evaluate recursive helpers or infer any particular value. The supported record has no type parameters, custom model or expanded nested fields. Missing, ambiguous or unsupported declarations keep the original evidence. The scanner skips symlinks. Git comparisons with `--specs` check both full snapshots so an edited helper can change an unchanged caller's report.
+
 ## Ranking omissions
 
 `analyze --triage` gives each `unmentioned` field on each outcome exactly one reason. Unknowns, skips and covered fields keep their usual labels. The first matching rule wins.
@@ -107,11 +128,12 @@ An explicit clause of the form `(x.new.a ≡ x.old.a) ⊎ (x.new.a ≡ value)` n
 
 Files match by relative path in directory and Git modes. Two supplied files are paired even if their names differ. Each snapshot has its own type index. Git mode reads committed regular `.rt` blobs in affected source trees, starting at the nearest enclosing `lib.rt` or `main.rt` directory. It compares changed files and any unchanged files whose analysis changed. For instance, adding a field in `types.rt` can expose an omission in `lib.rt` even if the contract text stayed the same. The filesystem scan skips symlinks, `.git` and `target`. A rename appears as a removal and an addition. Matching uses the qualified function name, guard and field path. A duplicate supported function name in one file is an error.
 
-Unchanged evidence is quiet. Adding an unmentioned field to a new function or outcome counts as a regression. Restoring a reference counts as an improvement. A removed tracked item or newly opaque predicate requires review. If no field findings were emitted for a function, changes to its model definition, trait member references, whole-value scope, parsed signature or clause tokens still produce a review note. Comments, clause order and body-only edits are ignored. The comparison does not establish semantic compatibility or catch every edit within a function. In particular, it does not inspect attributes, separate specification files or the proof build configuration.
+Unchanged evidence is quiet. Adding an unmentioned field to a new function or outcome counts as a regression. Restoring a reference counts as an improvement. A removed tracked item or newly opaque predicate requires review. If no field findings were emitted for a function, changes to its model definition, trait member references, whole-value scope, parsed signature or clause tokens still produce a review note. Comments, clause order and body-only edits are ignored. The comparison does not establish semantic compatibility or catch every edit within a function. In particular, it does not inspect attributes, arbitrary specification files or the proof build configuration.
 
 ## Machine-readable output
 
 - `analyze --json` emits schema version 2. Each file has a path, supported functions with branches and field labels, and skipped signatures with reasons. The optional `whole_values` list on a function identifies paths with no internal field analysis. The summary counts `whole_value_outputs` once per function path. It counts unmentioned and unknown field/outcome pairs separately.
+- v0.8 adds the field label `conditional`. The optional branch `conditions` map lists normalized input guards by field. The optional function `spec_helper` contains the helper name and definition line in `specs/Lib.antt`. Consumers with a fixed set of labels should handle `conditional` in both analysis and diff reports.
 - Optional `abstract_outputs` maps whole-value paths to `model`, `owns`, `impl_trait`, `dyn_trait`, `library` or `io_log`. The optional `trait_members` and `specs` arrays identify returned implementation members and supported spec forms. The summary counts `abstract_outputs` as a subset of whole values, `spec_functions` once per function and `unknown_only_functions` when every field label is unknown. Ghost definitions stay out of JSON.
 - `analyze --triage --json` adds a top-level `triage` object with `priority`, `review` and `backlog` counts and a `findings` array ordered by tier. Each row contains `path`, `function`, `declaration_line`, outcome `line`, `condition`, `field`, `has_postcondition`, `tier` and `reason`. Assignment hints include `write_line` and may have a `suggestion`. The three counts sum to `summary.gaps`. Rust users can call `Function::triage()` for a single function.
 - `triage.review_summary` counts `candidate`, `explained` and `open`. They sum to `triage.review`. Only review rows carry `assessment`, with `status`, `signal` and an optional supporting `source_line` in the same file. Candidates provide the proposed clause in the row's `suggestion` field.

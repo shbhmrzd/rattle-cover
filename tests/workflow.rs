@@ -516,3 +516,90 @@ fn guarded_choice_improves_an_omission_but_weakens_a_preservation_promise() {
         1,
     );
 }
+
+const MEASURED: &str = "struct Settings{mode:u8,limit:u8}
+fn defaults()->Settings ensures {specs.cost result ≡ 1} {}";
+const MEASURE: &str = "pub cost : Settings → ℕ\ncost (make _ n) = n";
+
+#[test]
+fn optional_helpers_are_rooted_and_visible_in_cli_reports() {
+    let s = Sandbox::create();
+    s.write("crate/src/lib.rt", MEASURED);
+    s.write("crate/specs/Lib.antt", MEASURE);
+    s.run(&["analyze", "crate", "--fail-on-gap"], 0);
+    s.run(&["analyze", "crate/src/lib.rt", "--specs"], 2);
+    s.run(
+        &["diff", "crate/src/lib.rt", "crate/src/lib.rt", "--specs"],
+        2,
+    );
+    let o = s.run(
+        &["analyze", "crate", "--specs", "--fail-on-gap", "--json"],
+        1,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["files"].as_array().unwrap().len(), 1);
+    assert_eq!(v["files"][0]["functions"][0]["spec_helper"]["name"], "cost");
+    assert_eq!(v["summary"]["unknown"], 0);
+    assert_eq!(v["summary"]["gaps"], 1);
+    let o = s.run(&["analyze", "crate", "--specs", "--bazel"], 0);
+    assert!(String::from_utf8(o.stdout)
+        .unwrap()
+        .contains("specs.cost (specs/Lib.antt, line 2)"));
+}
+
+#[test]
+fn helper_only_changes_recheck_unchanged_sources_in_git_and_directories() {
+    let s = Sandbox::create();
+    s.git(&["init", "-q"]);
+    s.write("pkg/src/lib.rt", MEASURED);
+    let both = "pub cost : Settings → ℕ\ncost (make m n) = total m n";
+    s.write("pkg/specs/Lib.antt", both);
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "both"]);
+    s.write("pkg/specs/Lib.antt", MEASURE);
+    s.git(&["commit", "-qam", "drop mode"]);
+    s.write("pkg/specs/Lib.antt", both);
+    s.run(
+        &["diff", "--git", "HEAD^", "HEAD", "--fail-on", "regression"],
+        0,
+    );
+    let o = s.run(
+        &[
+            "diff",
+            "--git",
+            "HEAD^",
+            "HEAD",
+            "--specs",
+            "--json",
+            "--fail-on",
+            "regression",
+        ],
+        1,
+    );
+    let d: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(d["summary"]["regressions"], 1);
+    assert_eq!(d["findings"][0]["field"], "result.mode");
+    assert_eq!(d["findings"][0]["path"], "pkg/src/lib.rt");
+    s.write("new/src/lib.rt", MEASURED);
+    s.write("new/specs/Lib.antt", MEASURE);
+    s.run(
+        &["diff", "pkg", "new", "--specs", "--fail-on", "regression"],
+        1,
+    );
+    s.write("new/specs/Lib.antt", &both.replace("total", "minimum"));
+    s.run(&["diff", "pkg", "new", "--specs", "--fail-on", "review"], 1);
+    s.write("new/specs/Lib.antt", &format!("-- comment\n{both}"));
+    s.run(&["diff", "pkg", "new", "--specs", "--fail-on", "review"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_helper_is_not_used() {
+    let repo = Sandbox::create();
+    repo.write("package/src/lib.rt", MEASURED);
+    repo.write("package/specs/Other.antt", MEASURE);
+    std::os::unix::fs::symlink("Other.antt", repo.0.join("package/specs/Lib.antt")).unwrap();
+    let out = repo.run(&["analyze", "package", "--specs", "--json"], 0);
+    let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(scan["summary"]["unknown"], 2);
+}
