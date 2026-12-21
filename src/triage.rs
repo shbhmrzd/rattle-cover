@@ -1,6 +1,6 @@
 //! Rank omissions without changing the evidence used by strict checks or diffs.
 //! Body observations are hints for review. They never establish preservation.
-use crate::{Evidence, Function, Words};
+use crate::{review::Assessment, Evidence, Function, Words};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -72,10 +72,13 @@ pub struct Gap<'a> {
     pub write_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<Assessment>,
 }
 
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct Hints {
+    pub(crate) assessments: BTreeMap<String, (Assessment, Option<String>)>,
     post: bool,
     // Each entry stores the reason and a supporting assignment line.
     state: BTreeMap<String, (Reason, usize)>,
@@ -203,8 +206,7 @@ impl Function {
                 } else {
                     Reason::Postcondition
                 };
-                // Never recommend a global clause for a branch-specific gap,
-                // a custom spec, or a field that the body itself assigns.
+                // Never suggest preservation for a field the body assigns.
                 let suggestion = (reason == Reason::SiblingWrite
                     && self.specs.is_empty()
                     && branch.condition == "all returns")
@@ -212,7 +214,15 @@ impl Function {
                         let old = field.replacen(".new.", ".old.", 1);
                         format!("ensures {{ {field} ≡ {old} }}")
                     });
+                let observation = self.hints.assessments.get(field);
+                let assessment = (reason.tier() == Tier::Review).then(|| {
+                    observation
+                        .map(|o| o.0)
+                        .unwrap_or_else(|| Assessment::open(self, field, reason))
+                });
+                let suggestion = suggestion.or_else(|| observation.and_then(|o| o.1.clone()));
                 out.push(Gap {
+                    assessment,
                     field,
                     line: branch.line,
                     condition: &branch.condition,

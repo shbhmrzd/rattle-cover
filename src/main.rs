@@ -1,6 +1,7 @@
 mod compare;
 mod inputs;
 use rattle_cover::{
+    review::Status,
     triage::{Gap, Tier},
     Evidence, Review,
 };
@@ -15,7 +16,7 @@ Run rattle-cover diff --help for comparison policies.
 Review return values and mutable state in .rt contracts.
 --bazel resolves local dependencies from literal BUILD.bazel rules.
 PATH defaults to the current directory. No compiler or network required.
---triage ranks gaps and summarizes the backlog. Add --json to see every row.
+--triage ranks gaps and explains review cases. Add --json to see every row.
 --fail-on-priority enables triage and exits 1 for priority gaps only.
 --fail-on-gap checks all unmentioned fields. Exit 2 for errors or no
 supported functions. Unknowns are reported separately. This is not a proof.";
@@ -59,10 +60,18 @@ struct RankedGap<'a> {
 }
 
 #[derive(Default, Serialize)]
+struct ReviewSummary {
+    candidate: usize,
+    explained: usize,
+    open: usize,
+}
+
+#[derive(Default, Serialize)]
 struct Triage<'a> {
     priority: usize,
     review: usize,
     backlog: usize,
+    review_summary: ReviewSummary,
     findings: Vec<RankedGap<'a>>,
 }
 
@@ -75,6 +84,13 @@ fn rank(files: &[FileReport]) -> Triage<'_> {
                     Tier::Priority => t.priority += 1,
                     Tier::Review => t.review += 1,
                     Tier::Backlog => t.backlog += 1,
+                }
+                if let Some(a) = gap.assessment {
+                    match a.status {
+                        Status::Candidate => t.review_summary.candidate += 1,
+                        Status::Explained => t.review_summary.explained += 1,
+                        Status::Open => t.review_summary.open += 1,
+                    }
                 }
                 t.findings.push(RankedGap {
                     path: &file.path,
@@ -90,10 +106,18 @@ fn rank(files: &[FileReport]) -> Triage<'_> {
 }
 
 fn render_triage(t: &Triage, s: &Summary) {
+    let noun = if s.gaps == 1 { "gap" } else { "gaps" };
     println!(
-        "{} raw gaps | Priority {} | Review {} | Backlog {}",
+        "{} raw {noun} | Priority {} | Review {} | Backlog {}",
         s.gaps, t.priority, t.review, t.backlog
     );
+    if t.review != 0 {
+        let r = &t.review_summary;
+        println!(
+            "Review cases | Candidate {} | Explained {} | Open {}",
+            r.candidate, r.explained, r.open
+        );
+    }
     for row in &t.findings {
         let g = &row.gap;
         if g.tier == Tier::Backlog {
@@ -112,8 +136,20 @@ fn render_triage(t: &Triage, s: &Summary) {
             print!(" (assignment at line {line})");
         }
         println!();
+        if let Some(a) = g.assessment {
+            let label = match a.status {
+                Status::Candidate => "Candidate",
+                Status::Explained => "Explained",
+                Status::Open => "Open",
+            };
+            print!("  {label}");
+            if let Some(line) = a.source_line {
+                print!(" (line {line})");
+            }
+            println!(" · {}", a.signal.explanation());
+        }
         if let Some(clause) = &g.suggestion {
-            println!("  If preservation is required, consider `{clause}`");
+            println!("  If required by callers, consider `{clause}`");
         }
     }
     if t.backlog != 0 {

@@ -4,6 +4,7 @@ pub mod diff;
 mod evidence;
 mod lexer;
 mod modules;
+pub mod review;
 mod shapes;
 mod spec;
 pub mod triage;
@@ -241,6 +242,7 @@ fn parse_fn<'a>(
     records: &Index<'a>,
     file: &str,
     owner: Option<Owner<'a>>,
+    local: &review::Local,
 ) -> Result<usize, String> {
     let w = &tokens.words;
     let line = tokens.lines[start];
@@ -376,7 +378,7 @@ fn parse_fn<'a>(
     let end = next(w, i);
     let post = !clauses.is_empty() || triples.iter().any(|(_, t)| t.post.is_some());
     let hints = triage::Hints::collect(&outputs.keys, post, &w[i..end], &tokens.lines[i..end]);
-    review.functions.push(Function {
+    let mut function = Function {
         hints,
         contract,
         name,
@@ -387,7 +389,16 @@ fn parse_fn<'a>(
         whole_values: outputs.whole,
         abstract_outputs: outputs.abstract_outputs,
         definitions: outputs.definitions,
-    });
+    };
+    local.inspect(
+        &mut function,
+        params,
+        ret,
+        &clauses,
+        i,
+        owner.map_or(generics, |o| o.params),
+    );
+    review.functions.push(function);
     Ok(end)
 }
 
@@ -413,6 +424,7 @@ fn scan<'a>(
     records: &Index<'a>,
 ) -> Result<Review, String> {
     let w = &tokens.words;
+    let local = review::Local::new(tokens);
     let mut review = Review {
         functions: vec![],
         skipped: vec![],
@@ -426,7 +438,7 @@ fn scan<'a>(
                     let mut j = body + 1;
                     while j < end - 1 {
                         j = if w[j] == "fn" {
-                            parse_fn(tokens, j, &mut review, records, file, Some(owner))?
+                            parse_fn(tokens, j, &mut review, records, file, Some(owner), &local)?
                         } else {
                             next(w, j)
                         };
@@ -437,7 +449,7 @@ fn scan<'a>(
             }
         }
         i = if w[i] == "fn" {
-            parse_fn(tokens, i, &mut review, records, file, None)?
+            parse_fn(tokens, i, &mut review, records, file, None, &local)?
         } else {
             next(w, i)
         };

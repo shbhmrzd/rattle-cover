@@ -223,6 +223,82 @@ def check_modules(report, tests, base, temp):
             raise SystemExit(f"Expected cross-file resolution of {key} to yield {fields}")
 
 
+def try_clauses(base, repaired, suggestions):
+    """Insert suggestions only in temporary copies of the pinned examples."""
+    shutil.copytree(base, repaired)
+    for r in sorted(suggestions, key=lambda r: -r["declaration_line"]):
+        file = repaired / r["path"]
+        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        start = r["declaration_line"]
+        body = next(i for i in range(start, len(lines)) if lines[i].strip() == "{")
+        indent = lines[body].split("{")[0] + "    "
+        lines.insert(body, indent + r["suggestion"] + "\n")
+        file.write_text("".join(lines), encoding="utf-8")
+
+
+def check_review(report, base, temp, v06):
+    """Freeze the v0.6 review cohort and check edits in both directions."""
+    old = json.loads(subprocess.check_output([v06, "analyze", base, "--triage", "--json"]))
+    current = report("analyze", base, "--triage")
+    triage = current.pop("triage")
+    baseline = old.pop("triage")
+    if current != old or baseline["review"] != 8 or "review_summary" in baseline:
+        raise SystemExit("Expected unchanged v0.6 evidence and exactly eight original review rows")
+    # Preserve the original fields, reasons, tiers and suggestions on all 131 rows.
+    def original(row):
+        row = dict(row)
+        row.pop("assessment", None)
+        if row["tier"] == "review":
+            row.pop("suggestion", None)
+        return row
+
+    if [original(r) for r in triage["findings"]] != baseline["findings"]:
+        raise SystemExit("Changed v0.6 triage rows")
+    cases = [r for r in triage["findings"] if r["tier"] == "review"]
+    expected = {
+        ("Pair::raise", "self.new.high"): ("candidate", "guarded_update", "mentioned"),
+        ("twice", "result.first.byte"): ("candidate", "returned_input", "equality"),
+        ("keeps_key", "result.size"): ("candidate", "derived_copy", "equality"),
+        ("keeps_key", "result.memo.hits"): ("explained", "custom_clone_reset", None),
+        ("any_suit", "result"): ("explained", "associated_constant", None),
+        ("greet", "result"): ("open", "io_only", None),
+        ("last_piece", "shape.new"): ("open", "dynamic_state", None),
+        ("checked", "result"): ("open", "insufficient_evidence", None),
+    }
+    if triage["review_summary"] != {"candidate": 3, "explained": 2, "open": 3}:
+        raise SystemExit("Unexpected review counts")
+    proposals, changes = [], []
+    for row in cases:
+        row["path"] = Path(row["path"]).relative_to(base).as_posix()
+        key = row["function"], row["field"]
+        status, signal, label = expected.pop(key)
+        assessment = row["assessment"]
+        if (assessment["status"], assessment["signal"]) != (status, signal):
+            raise SystemExit(f"Unexpected assessment for {key}: {assessment}")
+        if ("suggestion" in row) != bool(label):
+            raise SystemExit(f"Wrong suggestion policy for {key}")
+        if label:
+            proposals.append(row)
+            changes.append((row["path"], *key, "improvement", "unmentioned", label))
+    if expected:
+        raise SystemExit(f"Missing review cases: {expected}")
+    edited = temp / "reviewed"
+    try_clauses(base, edited, proposals)
+    after = report("analyze", edited, "--triage")
+    if (after["summary"] != dict(current["summary"], gaps=128)
+            or after["triage"]["review_summary"] != {"candidate": 0, "explained": 2, "open": 3}):
+        raise SystemExit("Unexpected outcome after adding review clauses")
+    reverse = [(p, n, f, "regression", new, old) for p, n, f, _, old, new in changes]
+    for before, after, wanted, code in ((base, edited, changes, 0), (edited, base, reverse, 1)):
+        rows = report("diff", before, after, "--fail-on", "regression", expected=code)["findings"]
+        actual = [(r["path"], r["function"], r["field"], r["level"], r["before"], r["after"])
+                  for r in rows]
+        if sorted(actual) != sorted(wanted):
+            raise SystemExit(f"Unexpected review diff: {actual}")
+    print("Matched all eight review cases. Three exact improvements, three reverse regressions, "
+          "two explained and three open.")
+
+
 def check_triage(report, scan, base, temp, output):
     """Match every raw gap and try the three preservation clauses on copies."""
     ranked = report("analyze", base, "--fail-on-priority", expected=1)
@@ -256,15 +332,7 @@ def check_triage(report, scan, base, temp, output):
     if {(r["path"], r["function"], r["field"]) for r in priority} != expected:
         raise SystemExit("Unexpected preservation candidates")
     repaired = temp / "repaired"
-    shutil.copytree(base, repaired)
-    for r in priority:
-        file = repaired / r["path"]
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
-        start = r["declaration_line"]
-        body = next(i for i in range(start, len(lines)) if lines[i].strip() == "{")
-        indent = lines[body].split("{")[0] + "    "
-        lines.insert(body, indent + r["suggestion"] + "\n")
-        file.write_text("".join(lines), encoding="utf-8")
+    try_clauses(base, repaired, priority)
     changes = report("diff", base, repaired)["findings"]
     improved = {(r["path"], r["function"], r["field"]) for r in changes
                 if (r["level"], r["before"], r["after"]) == ("improvement", "unmentioned", "preserved")}
@@ -292,7 +360,7 @@ def check_triage(report, scan, base, temp, output):
                 continue
             path, line = r["path"], r["line"]
             link = f"https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/{path}#L{line}"
-            reason = r.get("suggestion", r["reason"])
+            reason = r["suggestion"] if tier == "priority" else r["reason"]
             lines.append(f"| [{path.removesuffix('/src/lib.rt')} L{line}]({link}) | "
                          f"`{r['function']}` | {r['condition']} | `{r['field']}` | `{reason}` |")
         lines.append("")
@@ -309,6 +377,7 @@ def run():
     parser.add_argument("--abstract-report", type=Path, help="Write the 42-signature comparison")
     parser.add_argument("--triage-report", type=Path, help="Check and list all 131 ranked omissions")
     parser.add_argument("--v05", help="Compare the complete raw report to this v0.5 executable")
+    parser.add_argument("--v06", help="Check the eight review cases against a v0.6 executable")
     parser.add_argument("--with-bazel", action="store_true",
                         help="Check the two remaining imports using the four original BUILD.bazel files")
     parser.add_argument("--with-modules", action="store_true",
@@ -354,6 +423,8 @@ def run():
             print("Full raw report matches v0.5.")
         if args.triage_report:
             check_triage(report, scan, base, Path(temp), args.triage_report)
+        if args.v06:
+            check_review(report, base, Path(temp), args.v06)
         if args.with_bazel:
             check_bazel(report, args.tests, base, Path(temp))
         if args.with_modules:

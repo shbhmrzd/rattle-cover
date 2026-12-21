@@ -447,3 +447,72 @@ fn body_edits_change_priority_without_changing_contract_evidence() {
     let diff: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(diff["findings"], serde_json::json!([]));
 }
+
+#[test]
+fn assessments_preserve_raw_rows_and_strict_exit_status() {
+    let s = Sandbox::create();
+    s.write("a.rt", include_str!("../examples/review.rt"));
+    s.write(
+        "b.rt",
+        "trait Base{ghost count:{ℕ};}
+        fn instance()->impl Base ensures {result-Base.count ≡ 2} {}
+        fn read(v:u8)->u8 ensures {v ≡ 2} {}",
+    );
+    let raw = s.run(&["analyze", "--json"], 0);
+    let ranked = s.run(&["analyze", "--fail-on-priority", "--json"], 0);
+    let mut doc: serde_json::Value = serde_json::from_slice(&ranked.stdout).unwrap();
+    let triage = doc.as_object_mut().unwrap().remove("triage").unwrap();
+    assert_eq!(
+        doc,
+        serde_json::from_slice::<serde_json::Value>(&raw.stdout).unwrap()
+    );
+    assert_eq!(triage["review"], 3);
+    assert_eq!(
+        triage["review_summary"],
+        serde_json::json!({"candidate":1,"explained":1,"open":1})
+    );
+    let rows = triage["findings"].as_array().unwrap();
+    assert_eq!(rows[0]["assessment"]["signal"], "guarded_update");
+    assert_eq!(rows[0]["assessment"]["source_line"], 11);
+    assert_eq!(rows[1]["assessment"]["status"], "explained");
+    assert!(rows[1].get("suggestion").is_none());
+    assert_eq!(rows[2]["assessment"]["status"], "open");
+    assert!(rows[2]["assessment"].get("source_line").is_none());
+    let out = s.run(&["analyze", "--triage", "--fail-on-gap"], 1);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Candidate 1 | Explained 1 | Open 1"));
+    assert!(text.contains("ensures { (q.new.limit ≡ q.old.limit) ⊎ (q.new.limit ≡ requested) }"));
+}
+
+#[test]
+fn guarded_choice_improves_an_omission_but_weakens_a_preservation_promise() {
+    let s = Sandbox::create();
+    let src = include_str!("../examples/review.rt");
+    let point = "\n    ensures";
+    let choice = "ensures { (q.new.limit ≡ q.old.limit) ⊎ (q.new.limit ≡ requested) }";
+    s.write("gap.rt", src);
+    s.write(
+        "choice.rt",
+        &src.replace(point, &format!("\n    {choice}{point}")),
+    );
+    s.write(
+        "kept.rt",
+        &src.replace(
+            point,
+            &format!("\n    ensures {{ q.new.limit ≡ q.old.limit }}{point}"),
+        ),
+    );
+    s.run(&["analyze", "choice.rt", "--fail-on-gap"], 0);
+    s.run(
+        &["diff", "gap.rt", "choice.rt", "--fail-on", "regression"],
+        0,
+    );
+    s.run(
+        &["diff", "choice.rt", "gap.rt", "--fail-on", "regression"],
+        1,
+    );
+    s.run(
+        &["diff", "kept.rt", "choice.rt", "--fail-on", "regression"],
+        1,
+    );
+}

@@ -1,0 +1,13 @@
+// A lower limit is ignored. Existing usage must stay the same.
+pub struct Quota {
+    pub limit: u64,
+    pub used: u64,
+}
+
+pub fn extend(q: &mut Quota, requested: u64)
+    ensures { q.new.used ≡ q.old.used }
+{
+    if q.limit <= requested {
+        q.limit = requested;
+    }
+}

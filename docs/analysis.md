@@ -81,9 +81,27 @@ The scanner tokenizes a subset of Rattle and AnTT. Use spaced operators, as in t
 
 The body check looks for direct assignments such as `x.a = value` to a tracked top-level field. It ignores comments, literals, comparisons and compound assignments. A whole-parameter use, shadowing, a method call on the parameter itself or an unrecognized projection disables the hint for that parameter. A possible macro invocation disables body hints for the function. A read of a sibling also rules out a suggestion for that sibling. Nested paths, aliases and indirect writes are outside this heuristic.
 
-An assignment can be conditional or unreachable. Only an unconditional `sibling_write` gap outside a custom spec receives an example `ensures` clause. Check that the proposed equality is meaningful for the field type and intended on every return. The scanner never applies it. Body hints can change the ranking without affecting the written evidence or the diff.
+An assignment can be conditional or unreachable. An unconditional `sibling_write` gap outside a custom spec can receive an example preservation clause. Check that the proposed equality is meaningful for the field type and intended on every return. The scanner never applies it. Body hints can change the ranking without affecting the written evidence or the diff.
 
 `--fail-on-priority` implies triage and exits 1 for priority rows. `--triage --fail-on-gap` shows the short list and still exits 1 for **any** gap, including the backlog. The two exit policies are mutually exclusive. Use `--gaps-only` separately for the unranked list. Invalid invocations and scans with no supported functions exit 2.
+
+## Assessing review cases
+
+Every review row gets one of three assessments. A **candidate** offers a clause to consider. **Explained** records a reason why extending the contract might be inappropriate. **Open** means more information is needed. None suppresses a gap or affects the priority threshold. [See all eight cases](review.md).
+
+The following observations require a single unconditional outcome outside custom specifications. They use the current file and skip unsupported shapes.
+
+| Signal | Assessment | Required source pattern |
+| --- | --- | --- |
+| `guarded_update` | Candidate | One `if` with no alternative or surrounding statements assigns a by-value parameter to a tracked field. The guard is a boolean parameter, a simple comparison of the field and argument, or the same comparison through shared accessors on a local trait bound. |
+| `returned_input` | Candidate | A direct record constructor initializes its fields from by-value arguments. An omitted field can receive a whole-field equality when it contains a single tracked leaf. |
+| `derived_copy` | Candidate | The entire body returns `arg.clone()` for a shared input of the return type. A local record derives `Clone` and the missing field is a primitive. |
+| `custom_clone_reset` | Explained | A derived clone contains a locally implemented clone. Its relation compares a different field, and its constructor explicitly initializes this field to zero. |
+| `associated_constant` | Explained | A local returned trait has no receiver methods and declares a natural-number ghost constant. The single clause equates this member to a numeral. |
+
+Open rows use `io_only`, `dynamic_state` or `insufficient_evidence` to guide the next question. The scanner does no method dispatch, path execution, invariant reasoning or proof checking. Aliases, additional statements and indirect calls can prevent a match.
+
+An explicit clause of the form `(x.new.a ≡ x.old.a) ⊎ (x.new.a ≡ value)` now counts as `mentioned` in either order. Both alternatives must name the same tracked path and the replacement must be a simple name. Other disjunctions remain opaque. Replacing unconditional preservation with this choice produces a regression.
 
 ## Comparing snapshots
 
@@ -96,5 +114,6 @@ Unchanged evidence is quiet. Adding an unmentioned field to a new function or ou
 - `analyze --json` emits schema version 2. Each file has a path, supported functions with branches and field labels, and skipped signatures with reasons. The optional `whole_values` list on a function identifies paths with no internal field analysis. The summary counts `whole_value_outputs` once per function path. It counts unmentioned and unknown field/outcome pairs separately.
 - Optional `abstract_outputs` maps whole-value paths to `model`, `owns`, `impl_trait`, `dyn_trait`, `library` or `io_log`. The optional `trait_members` and `specs` arrays identify returned implementation members and supported spec forms. The summary counts `abstract_outputs` as a subset of whole values, `spec_functions` once per function and `unknown_only_functions` when every field label is unknown. Ghost definitions stay out of JSON.
 - `analyze --triage --json` adds a top-level `triage` object with `priority`, `review` and `backlog` counts and a `findings` array ordered by tier. Each row contains `path`, `function`, `declaration_line`, outcome `line`, `condition`, `field`, `has_postcondition`, `tier` and `reason`. Assignment hints include `write_line` and may have a `suggestion`. The three counts sum to `summary.gaps`. Rust users can call `Function::triage()` for a single function.
+- `triage.review_summary` counts `candidate`, `explained` and `open`. They sum to `triage.review`. Only review rows carry `assessment`, with `status`, `signal` and an optional supporting `source_line` in the same file. Candidates provide the proposed clause in the row's `suggestion` field.
 - `diff --json` emits its own schema version 1. The root includes the input mode and names, summary and findings. Each finding includes a level, reason, path, function, condition, field, before and after labels, and old and new line numbers. Unavailable values are null. A line identifies the first matching guard, or the function declaration for unconditional evidence. Paths in a direct two-file comparison name the second input.
 - Output is deterministic for identical inputs. Use the process exit code to check whether the command completed or the selected policy triggered. Invalid input can terminate before a JSON document is available.

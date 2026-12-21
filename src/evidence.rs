@@ -96,6 +96,39 @@ fn equality(fields: &mut Fields, lhs: Words, rhs: Words) {
     }
 }
 
+// A guarded update can list two possible values. Treat only this narrow
+// disjunction as a mention. Neither equality holds on every return.
+fn update_choice(fields: &Fields, expr: Words) -> Option<String> {
+    let at = find_top(expr, "⊎")?;
+    let a = outer(&expr[..at]);
+    let b = outer(&expr[at + 1..]);
+    for (keep, replace) in [(a, b), (b, a)] {
+        let Some(eq) = find_top(keep, "≡") else {
+            continue;
+        };
+        let Some(new) = projection(&keep[..eq]) else {
+            continue;
+        };
+        let Some(old) = projection(&keep[eq + 1..]) else {
+            continue;
+        };
+        let [target @ .., "≡", input] = replace else {
+            continue;
+        };
+        if fields.contains_key(&new)
+            && preserved(&new, &old)
+            && projection(target).as_ref() == Some(&new)
+            && input.starts_with(char::is_alphabetic)
+            && input.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && !matches!(*input, "self" | "result")
+            && !fields.keys().any(|k| k.split('.').next() == Some(*input))
+        {
+            return Some(new);
+        }
+    }
+    None
+}
+
 pub(super) fn inspect(fields: &mut Fields, expr: Words) {
     let expr = outer(expr);
     if expr.is_empty() {
@@ -103,6 +136,10 @@ pub(super) fn inspect(fields: &mut Fields, expr: Words) {
         return;
     }
     if expr.contains(&"⊎") || expr.contains(&"→") {
+        if let Some(field) = update_choice(fields, expr) {
+            record(fields, &field, Evidence::Mentioned);
+            return;
+        }
         references(fields, expr, Evidence::Unknown);
         return;
     }

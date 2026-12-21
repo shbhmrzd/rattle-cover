@@ -28,6 +28,21 @@ The script selects files ending in `src/lib.rt` under `programs/` and `prover/` 
 | [quiet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `result` inside a delegated spec |
 | [greet](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tests/programs/by_hand/clauses/src/lib.rt) | `io.new` for the final log |
 
+## Rechecking the eight review cases
+
+Build the current release binary and use the same pinned upstream tests as above. The historical binary fixes the review set before the new assessments are checked.
+
+```sh
+cargo build --release --locked
+cargo install --locked --git https://github.com/shbhmrzd/rattle-cover.git \
+  --rev a605cefd70cf2a2ae08bc690e1900bb5cd21b7e6 --root target/v06 rattle-cover
+python3 scripts/check_upstream.py ../rattle/rattle/tests \
+  --v06 target/v06/bin/rattle-cover --triage-report target/triage.md
+cmp docs/triage.md target/triage.md
+```
+
+The script compares raw reports and checks every original triage row, including paths, fields, reasons and tiers. It checks all [eight assessments](review.md), inserts the three new suggestions into separate temporary copies, verifies the exact evidence changes and reverses the diff. It also rechecks the original three preservation candidates independently. The script never compiles Rattle or runs a proof.
+
 ## Reviewing omissions
 
 The [v0.6 review](triage.md) matches all 131 raw omissions by file, function, declaration line, outcome line, condition and field. Of 113 affected functions, 106 have no explicit return postcondition. They account for 123 omissions. The 10 unknown pairs stay outside the ranking.
